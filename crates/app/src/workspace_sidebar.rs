@@ -300,8 +300,10 @@ const fn menu_group(action: &SidebarAction) -> u8 {
         A::ShelfClear | A::ShelfRemove(_) => 10,
         A::HistoryJump { .. } | A::TimelineStep { .. } => 11,
         A::SetSidebarPeek(_) => 12,
-        A::HideSection(_) | A::ShowSection(..) => 13,
+        A::ShowSection(..) => 13,
         A::ToggleFollow(_) => 14,
+        // A heading's own Hide, kept apart from the sections list under it (#465).
+        A::HideSection(_) => 15,
     }
 }
 
@@ -1022,12 +1024,15 @@ const HIDEABLE: [SidebarSection; 4] = [
     SidebarSection::Network,
 ];
 
-/// The menu of a hideable section's heading (or Home's row): Hide.
-pub(super) fn section_menu(section: SidebarSection) -> Vec<SidebarRow> {
-    vec![row(
+/// The menu of a hideable section's heading (or Home's row): Hide, then the menu of the
+/// sidebar's empty space, so a hidden section can be brought back from any heading (#465).
+pub(super) fn section_menu(section: SidebarSection, cx: &App) -> Vec<SidebarRow> {
+    let mut items = vec![row(
         t!("sidebar.hide_section"),
         SidebarAction::HideSection(section),
-    )]
+    )];
+    items.extend(Workspace::sidebar_space_menu(cx));
+    items
 }
 
 /// Whether a section of the sidebar is hidden (#323).
@@ -3481,13 +3486,14 @@ impl Workspace {
             .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
                 this.toggle_section(section, cx);
             }))
-            // Home, Favorites, This PC and Network can be hidden (#323, #387); a right click elsewhere on the
-            // sidebar brings them back.
+            // Home, Favorites, This PC and Network can be hidden (#323, #387); the menu also
+            // brings them back (#465), as a right click elsewhere on the sidebar does.
             .when(HIDEABLE.contains(&section), |d| {
                 d.on_mouse_down(
                     MouseButton::Right,
                     cx.listener(move |this, e: &MouseDownEvent, _, cx| {
-                        this.open_sidebar_menu(e.position, section_menu(section), cx);
+                        let items = section_menu(section, cx);
+                        this.open_sidebar_menu(e.position, items, cx);
                     }),
                 )
             });
@@ -4573,6 +4579,13 @@ impl Workspace {
             }))
     }
 
+    /// A tab row's element id, keyed by the tab's identity rather than its place: GPUI keeps the
+    /// hover and tooltip state per id, so a place-based id left a moved tab with the tooltip of
+    /// the tab that used to sit there.
+    pub(crate) fn tab_row_id(&self, ix: usize) -> gpui::ElementId {
+        ("tab", self.tabs.get(ix).map_or(u64::MAX, |t| t.id)).into()
+    }
+
     /// What a tab shows on hover: the full path of its folder (one line per side of a split
     /// tab); a page's own name for Home, Settings and the like.
     pub(crate) fn tab_tip(&self, ix: usize, cx: &App) -> Option<String> {
@@ -4626,7 +4639,7 @@ impl Workspace {
             theme::h_row_side()
         };
         let row = div()
-            .id(("tab", ix))
+            .id(self.tab_row_id(ix))
             .debug_selector(|| format!("tab-{ix}"))
             .group(group.clone())
             .h(if split {
