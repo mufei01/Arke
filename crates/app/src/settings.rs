@@ -120,6 +120,20 @@ pub(crate) enum ThemeMode {
     Dark,
 }
 
+/// Where the file list's icons come from: Arke's own set, or the ones Windows gives each item.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum IconSource {
+    /// Arke's own icons for the file types it knows. Programs, shortcuts and unknown types still
+    /// show Windows' icons, exactly as before.
+    #[default]
+    Arke,
+    /// What File Explorer shows: the icon Windows registered for each file type or program, the
+    /// icon of a shortcut's target, and a folder's own icon when it was changed in Explorer
+    /// (`desktop.ini`). Installing or updating a program changes them as it does in Explorer.
+    Windows,
+}
+
 /// Accent color for selection, focus and buttons. Stored as a string: `"arke"` (default orange),
 /// `"windows"` (system accent) or `"#rrggbb"`. Anything else falls back to the default.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -626,6 +640,8 @@ pub(crate) struct Settings {
     pub(crate) show_extensions: bool,
     /// Thumbnails for images in grid view; type icons when off.
     pub(crate) show_thumbnails: bool,
+    /// Arke's own icons, or the ones File Explorer shows (settings).
+    pub(crate) icon_source: IconSource,
     /// Thumbnails on network locations too. Reads images from the server, off by default.
     pub(crate) network_thumbnails: bool,
     /// Default sort for new tabs; changes also apply to tabs that have not picked their own sort.
@@ -847,6 +863,7 @@ impl Default for Settings {
             start_location: StartLocation::default(),
             show_extensions: true,
             show_thumbnails: true,
+            icon_source: IconSource::Arke,
             network_thumbnails: false,
             sort_by: SortBy::default(),
             sort_descending: false,
@@ -1772,6 +1789,20 @@ pub(crate) fn parse_export(bytes: &[u8]) -> Result<Settings, BackupError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The icon source is Arke's own unless chosen otherwise, also in an older settings file
+    /// that has no such key.
+    #[test]
+    fn icon_source_defaults_to_arke() {
+        assert_eq!(Settings::default().icon_source, IconSource::Arke);
+        let old: Settings = serde_json::from_str("{}").unwrap();
+        assert_eq!(old.icon_source, IconSource::Arke);
+        let windows: Settings = serde_json::from_str(r#"{"icon_source":"windows"}"#).unwrap();
+        assert_eq!(windows.icon_source, IconSource::Windows);
+        let round_trip: Settings =
+            serde_json::from_str(&serde_json::to_string(&windows).unwrap()).unwrap();
+        assert_eq!(round_trip.icon_source, IconSource::Windows);
+    }
 
     /// Global search network locations: user-added plus, when auto is on, network drives and recent shares,
     /// minus exclusions, without duplicates.

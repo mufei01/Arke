@@ -128,6 +128,7 @@ mod win_fileops;
 mod win_folder_com;
 mod win_folder_visit;
 mod win_http;
+mod win_icon_notify;
 mod win_icons;
 mod win_inuse;
 mod win_jumplist;
@@ -1547,6 +1548,7 @@ fn start_type_names(cx: &mut App) {
     media::start_icon_probe(win_dragimage::registered_default_icon, move || {
         let _ = notify.try_send(());
     });
+    media::start_assoc_watch(cx);
     cx.spawn(async move |cx| {
         while rx.recv_async().await.is_ok() {
             cx.update(App::refresh_windows);

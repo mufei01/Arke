@@ -3132,6 +3132,38 @@ settings.show_extensions:
   es: Mostrar extensiones de nombre de archivo
   pt-BR: Mostrar extensões de nomes de arquivos
   ja: ファイル名拡張子を表示
+settings.icon_source:
+  en: "File icons"
+  zh-TW: "檔案圖示"
+  zh-CN: "文件图标"
+  de: "Dateisymbole"
+  es: "Iconos de archivos"
+  pt-BR: "Ícones de arquivos"
+  ja: "ファイルのアイコン"
+settings.icon_source_desc:
+  en: "Arke's own, or the ones File Explorer shows for programs, file types and folders with a custom icon. Windows' icons follow installed programs."
+  zh-TW: "使用 Arke 自帶的圖示，或使用 Windows 檔案總管顯示的圖示：程式、檔案類型與自訂圖示的資料夾都依檔案總管顯示，安裝軟體後跟著變更。"
+  zh-CN: "使用 Arke 自带的图标，或使用 Windows 资源管理器显示的图标：程序、文件类型和自定义图标的文件夹都按资源管理器显示，安装软件后跟着变化。"
+  de: Arkes eigene Symbole oder die, die der Windows-Explorer für Programme, Dateitypen und Ordner mit eigenem Symbol zeigt. Windows-Symbole folgen installierten Programmen.
+  es: Los propios de Arke o los que muestra el Explorador de Windows para programas, tipos de archivo y carpetas con un icono propio. Los iconos de Windows siguen a los programas instalados.
+  pt-BR: Os ícones do Arke ou os que o Explorador de Arquivos do Windows mostra para programas, tipos de arquivo e pastas com um ícone próprio. Os ícones do Windows acompanham os programas instalados.
+  ja: Arke 独自のアイコン、または Windows エクスプローラーがプログラム、ファイルの種類、アイコンを変更したフォルダーに表示するアイコン。Windows のアイコンはインストールしたプログラムに合わせて変わります。
+settings.icon_source_arke:
+  en: "Arke"
+  zh-TW: "Arke"
+  zh-CN: "Arke"
+  de: "Arke"
+  es: "Arke"
+  pt-BR: "Arke"
+  ja: "Arke"
+settings.icon_source_windows:
+  en: "Windows"
+  zh-TW: "Windows"
+  zh-CN: "Windows"
+  de: "Windows"
+  es: "Windows"
+  pt-BR: "Windows"
+  ja: "Windows"
 settings.show_thumbnails:
   en: "Show thumbnails"
   zh-TW: "顯示縮圖"

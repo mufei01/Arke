@@ -161,7 +161,7 @@ impl Explorer {
                 .map(|ix| {
                     entries
                         .get(ix)
-                        .and_then(|e| MediaKey::for_entry(&dir, e, false))
+                        .and_then(|e| MediaKey::for_entry(&dir, e, false, self.icon_source))
                         .map(|k| k.with_icon_px(icon_px))
                 })
                 .collect();

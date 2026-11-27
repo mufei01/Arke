@@ -119,7 +119,7 @@ pub(crate) use view::{caption_buttons, error_toast, ghost_button, kind_icon, too
 use crate::bench::{Bench, BenchStep};
 use crate::media::MediaStore;
 use crate::press_guard::is_double_click;
-use crate::settings::{Density, SettingsStore};
+use crate::settings::{Density, IconSource, SettingsStore};
 use crate::shell::{Place, Shell};
 use crate::text_input::{InputEvent, TextInput};
 use crate::theme;
@@ -764,6 +764,8 @@ pub(crate) struct Explorer {
     /// Labels of the collapsed sections of the folder on show (#287); not saved.
     collapsed_groups: std::collections::HashSet<SharedString>,
     pub(crate) show_thumbnails: bool,
+    /// Arke's own icons, or the ones File Explorer shows (settings).
+    pub(crate) icon_source: IconSource,
     /// Read images and exe icons on network locations too (settings, off by default).
     pub(crate) network_thumbnails: bool,
     /// Names given to mapped drives and network places (settings), shown for their roots.
@@ -1202,6 +1204,7 @@ impl Explorer {
             group_cache: groups::GroupCache::default(),
             collapsed_groups: std::collections::HashSet::new(),
             show_thumbnails: settings.read(cx).settings.show_thumbnails,
+            icon_source: settings.read(cx).settings.icon_source,
             network_thumbnails: settings.read(cx).settings.network_thumbnails,
             place_names: settings.read(cx).settings.place_names.clone(),
             language: crate::settings::Language::System,
@@ -3369,6 +3372,7 @@ impl Explorer {
             self.ensure_sorted(cx);
         }
         self.show_thumbnails = settings.show_thumbnails;
+        self.icon_source = settings.icon_source;
         self.network_thumbnails = settings.network_thumbnails;
         self.place_names = settings.place_names.clone();
         self.tree_setting(settings.details_tree);

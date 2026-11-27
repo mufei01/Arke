@@ -1149,10 +1149,13 @@ impl Explorer {
             }),
             self.ui_scale,
         );
+        let icons = self.icon_source;
         let key = |ix: usize| {
             entries.get(ix).and_then(|e| {
                 if allowed {
-                    MediaKey::sized(&dir, e, thumb_px)
+                    MediaKey::sized(&dir, e, thumb_px, icons)
+                } else if icons == crate::settings::IconSource::Windows {
+                    MediaKey::windows_type_icon(e)
                 } else {
                     MediaKey::type_icon(e)
                 }

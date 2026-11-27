@@ -837,9 +837,14 @@ impl Explorer {
         {
             job.request.own_icon = wants_system_icon(&entry);
             // The row's name may be a nested tree path: key on the dragged file itself.
-            job.ready = MediaKey::at(job.request.path.clone(), &entry, Some(THUMBNAIL_SIZE))
-                .and_then(|key| self.media.read(cx).get_or_nearby(&key))
-                .and_then(|image| thumbnail_of(&image));
+            job.ready = MediaKey::at(
+                job.request.path.clone(),
+                &entry,
+                Some(THUMBNAIL_SIZE),
+                self.icon_source,
+            )
+            .and_then(|key| self.media.read(cx).get_or_nearby(&key))
+            .and_then(|image| thumbnail_of(&image));
             job.decode = job.ready.is_none() && can_thumbnail(&entry);
         }
         Some(job)

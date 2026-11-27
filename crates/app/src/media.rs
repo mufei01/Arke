@@ -22,6 +22,7 @@ use std::sync::{Arc, LazyLock, OnceLock};
 use std::time::{Duration, Instant, SystemTime};
 
 use arke_core::Entry;
+use arke_core::entry::EntryKind;
 use arke_core::filetype::{
     MAX_THUMBNAIL_SOURCE, can_pdf_thumbnail, can_thumbnail, can_video_thumbnail, wants_system_icon,
     wants_type_icon,
@@ -36,6 +37,7 @@ use parking_lot::Mutex;
 
 use crate::explorer::Services;
 use crate::media_budget::{Decoded, Pins};
+use crate::settings::IconSource;
 
 /// System icon pixel size (the grid shows them at 64 px, the list at 16).
 pub(crate) const SYSTEM_ICON_SIZE: u32 = 64;
@@ -93,6 +95,18 @@ pub(crate) struct MediaKey {
     /// Longest side to decode a thumbnail at. For system icons the physical size they are drawn at
     /// (see [`icon_source_px`]), or 0 for the fixed [`SYSTEM_ICON_SIZE`].
     px: u32,
+    /// For system icons, the [`ASSOC_EPOCH`] they were asked in; 0 for thumbnails. A program
+    /// installed or removed changes the icons Windows gives; keys from before it no longer match,
+    /// so the icons are asked for again.
+    assoc: u64,
+}
+
+/// Bumped when Windows says file associations changed. Thumbnails don't depend on them and keep
+/// their keys, so they are not reloaded.
+static ASSOC_EPOCH: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+fn assoc_epoch() -> u64 {
+    ASSOC_EPOCH.load(std::sync::atomic::Ordering::Relaxed)
 }
 
 /// Per extension: whether the registered icon is the file itself (so no type icon exists), as
@@ -146,34 +160,63 @@ pub(crate) fn start_icon_probe(
     }
 }
 
+/// Watches Windows' "file associations changed" notice (a program was installed, removed or made
+/// the default) and repaints every window, so the icons come from the new registrations instead of
+/// the cached ones. Keys made by [`MediaKey`] carry [`ASSOC_EPOCH`], which this bumps.
+pub(crate) fn start_assoc_watch(cx: &mut App) {
+    let (tx, rx) = flume::bounded::<()>(1);
+    let watching = crate::win_icon_notify::watch(move || {
+        ASSOC_EPOCH.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let _ = tx.try_send(());
+    });
+    if !watching {
+        return;
+    }
+    cx.spawn(async move |cx| {
+        while rx.recv_async().await.is_ok() {
+            cx.update(App::refresh_windows);
+        }
+    })
+    .detach();
+}
+
 impl MediaKey {
     /// Whether (and which) media this item needs, with thumbnails at the default size. With
     /// `thumbnails` false (Details view) only system icons.
-    pub(crate) fn for_entry(dir: &Path, entry: &Entry, thumbnails: bool) -> Option<Self> {
-        Self::sized(dir, entry, thumbnails.then_some(THUMBNAIL_SIZE))
+    pub(crate) fn for_entry(
+        dir: &Path,
+        entry: &Entry,
+        thumbnails: bool,
+        icons: IconSource,
+    ) -> Option<Self> {
+        Self::sized(dir, entry, thumbnails.then_some(THUMBNAIL_SIZE), icons)
     }
 
     /// Like [`Self::for_entry`], with thumbnails decoded at `thumbnail_px` (`None`: no
     /// thumbnails). `entry.name` may be a nested tree row's relative path.
-    pub(crate) fn sized(dir: &Path, entry: &Entry, thumbnail_px: Option<u32>) -> Option<Self> {
-        Self::at(dir.join(&*entry.name), entry, thumbnail_px)
+    pub(crate) fn sized(
+        dir: &Path,
+        entry: &Entry,
+        thumbnail_px: Option<u32>,
+        icons: IconSource,
+    ) -> Option<Self> {
+        Self::at(dir.join(&*entry.name), entry, thumbnail_px, icons)
     }
 
     /// Key for the file at `path` (whose listing entry is `entry`).
-    pub(crate) fn at(path: PathBuf, entry: &Entry, thumbnail_px: Option<u32>) -> Option<Self> {
+    pub(crate) fn at(
+        path: PathBuf,
+        entry: &Entry,
+        thumbnail_px: Option<u32>,
+        icons: IconSource,
+    ) -> Option<Self> {
         if wants_type_icon(entry)
             && !entry.is_cloud_placeholder()
             && icon_is_per_file(entry.extension())
         {
             // The registered icon is the file's own (`%1`): ask for this file, like `.ico`. Not
             // for an online-only cloud file: reading it would download it.
-            return Some(Self {
-                path,
-                modified: entry.modified,
-                size: entry.size,
-                kind: MediaKind::SystemIcon,
-                px: 0,
-            });
+            return Some(Self::system(path, entry));
         }
         if let Some(key) = Self::type_icon(entry) {
             return Some(key);
@@ -184,11 +227,14 @@ impl MediaKey {
             (MediaKind::Video, thumbnail_px?)
         } else if can_pdf_thumbnail(entry) {
             (MediaKind::Pdf, thumbnail_px?)
+        } else if let Some(px) = thumbnail_px.filter(|_| can_thumbnail(entry)) {
+            (MediaKind::Thumbnail, px)
+        } else if icons == IconSource::Windows {
+            // A picture takes its thumbnail where one can be made; everything else takes the
+            // icon File Explorer shows for it.
+            return Self::windows_icon(path, entry);
         } else {
-            (
-                MediaKind::Thumbnail,
-                thumbnail_px.filter(|_| can_thumbnail(entry))?,
-            )
+            return None;
         };
         Some(Self {
             path,
@@ -196,22 +242,84 @@ impl MediaKey {
             size: entry.size,
             kind,
             px,
+            assoc: if kind == MediaKind::SystemIcon {
+                assoc_epoch()
+            } else {
+                0
+            },
         })
     }
 
-    /// Key for the icon Windows has for `entry`'s type ([`wants_type_icon`]): one per
-    /// extension, shared by every file of that type. Reads no file, so also for folders where
-    /// thumbnails and file icons aren't loaded (network shares).
-    pub(crate) fn type_icon(entry: &Entry) -> Option<Self> {
-        (wants_type_icon(entry)
-            && (entry.is_cloud_placeholder() || !icon_is_per_file(entry.extension())))
-        .then(|| Self {
-            path: PathBuf::from(format!("{TYPE_ICON_PREFIX}{}", entry.extension())),
+    /// The icon File Explorer would show: a folder's own icon (including one set in Explorer
+    /// through `desktop.ini`), a shortcut's or program's own icon, or the icon registered for the
+    /// file's type. Folders and per-file icons are asked for by path; types are asked for once per
+    /// extension, which only reads the registry (so network shares stay cheap).
+    fn windows_icon(path: PathBuf, entry: &Entry) -> Option<Self> {
+        if entry.is_cloud_placeholder() {
+            // Reading the file's icon could download an online-only cloud file.
+            return None;
+        }
+        if entry.is_dir_like() {
+            return Some(Self::system(path, entry));
+        }
+        let ext = entry.extension();
+        if ext.is_empty() {
+            return None;
+        }
+        if icon_is_per_file(ext) {
+            return Some(Self::system(path, entry));
+        }
+        Self::type_icon_of(ext)
+    }
+
+    /// A system icon key for one file: its own icon, keyed by the file and its time so an
+    /// updated program shows its new icon.
+    fn system(path: PathBuf, entry: &Entry) -> Self {
+        Self {
+            path,
+            modified: entry.modified,
+            size: entry.size,
+            kind: MediaKind::SystemIcon,
+            px: 0,
+            assoc: assoc_epoch(),
+        }
+    }
+
+    /// Key for the icon Windows registered for `ext` ([`wants_type_icon`]): one per extension,
+    /// shared by every file of that type. Reads no file, so also for folders where thumbnails and
+    /// file icons aren't loaded (network shares).
+    fn type_icon_of(ext: &str) -> Option<Self> {
+        (!ext.is_empty()).then(|| Self {
+            path: PathBuf::from(format!("{TYPE_ICON_PREFIX}{ext}")),
             modified: None,
             size: 0,
             kind: MediaKind::SystemIcon,
             px: 0,
+            assoc: assoc_epoch(),
         })
+    }
+
+    /// Key for the icon Windows has for `entry`'s type ([`wants_type_icon`]).
+    pub(crate) fn type_icon(entry: &Entry) -> Option<Self> {
+        if wants_type_icon(entry)
+            && (entry.is_cloud_placeholder() || !icon_is_per_file(entry.extension()))
+        {
+            Self::type_icon_of(entry.extension())
+        } else {
+            None
+        }
+    }
+
+    /// The icon Windows registered for `entry`'s type even when Arke has an icon of its own for
+    /// the type: what "Windows icons" shows on network shares, where reading a file for its own
+    /// icon is not wanted. Only the registry is read.
+    pub(crate) fn windows_type_icon(entry: &Entry) -> Option<Self> {
+        (!wants_system_icon(entry)
+            && entry.kind == EntryKind::File
+            && !entry.extension().is_empty()
+            && !icon_is_per_file(entry.extension()))
+        .then(|| Self::type_icon_of(entry.extension()))
+        .flatten()
     }
 
     /// A system icon key that wants its icon at `px` physical pixels (see [`icon_source_px`]), so
@@ -1056,6 +1164,7 @@ mod icon_fit_tests {
             size: 1,
             kind,
             px: 0,
+            assoc: 0,
         };
         assert_eq!(key(MediaKind::SystemIcon).with_icon_px(20).px, 20);
         assert_eq!(key(MediaKind::Thumbnail).with_icon_px(20).px, 0);
@@ -1064,5 +1173,54 @@ mod icon_fit_tests {
             key(MediaKind::SystemIcon).with_icon_px(20),
             "each size is its own picture"
         );
+    }
+}
+
+#[cfg(test)]
+mod windows_icon_tests {
+    use super::{IconSource, MediaKey, MediaKind};
+    use arke_core::Entry;
+    use arke_core::entry::EntryKind;
+    use std::path::{Path, PathBuf};
+
+    fn entry(name: &str, kind: EntryKind, attributes: u32) -> Entry {
+        Entry::new(name, kind, 10, None, attributes)
+    }
+
+    /// "Windows icons" asks Windows for the icon Explorer shows: per folder (so a folder's own
+    /// `desktop.ini` icon and a special folder's icon show), per extension for known types, and
+    /// still thumbnails where a picture can be made. Arke's own icons stay the default.
+    #[test]
+    fn windows_icons_are_the_ones_explorer_shows() {
+        let dir = Path::new(r"C:\pictures");
+        let folder = entry("Holiday", EntryKind::Dir, 0);
+        let key = MediaKey::sized(dir, &folder, None, IconSource::Windows).unwrap();
+        assert_eq!(key.kind, MediaKind::SystemIcon);
+        assert_eq!(key.path, PathBuf::from(r"C:\pictures\Holiday"));
+
+        let photo = entry("photo.png", EntryKind::File, 0);
+        assert!(MediaKey::sized(dir, &photo, None, IconSource::Arke).is_none());
+        let key = MediaKey::sized(dir, &photo, None, IconSource::Windows).unwrap();
+        assert_eq!(key.kind, MediaKind::SystemIcon);
+        assert_eq!(key.path, PathBuf::from("*.png"), "one icon per type");
+        assert_eq!(
+            MediaKey::sized(dir, &photo, Some(192), IconSource::Windows)
+                .unwrap()
+                .kind,
+            MediaKind::Thumbnail,
+            "a picture still shows its thumbnail"
+        );
+
+        // An online-only cloud file is never read for its icon.
+        let online = entry("cloud.png", EntryKind::File, 0x40_0000);
+        assert!(MediaKey::sized(dir, &online, None, IconSource::Windows).is_none());
+
+        // A drive without file icons (network shares) still gets registry type icons.
+        let share = entry("plan.png", EntryKind::File, 0);
+        assert_eq!(
+            MediaKey::windows_type_icon(&share).map(|key| key.path),
+            Some(PathBuf::from("*.png"))
+        );
+        assert!(MediaKey::windows_type_icon(&folder).is_none());
     }
 }

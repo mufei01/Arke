@@ -180,7 +180,12 @@ fn thumbnails_follow_the_icon_size(cx: &mut TestAppContext) {
             let width = view.update(cx, |v, cx| {
                 let px = v.thumbnail_px();
                 let entry = v.view()?.first()?.clone();
-                let key = MediaKey::sized(Path::new(r"C:\pics"), &entry, Some(px))?;
+                let key = MediaKey::sized(
+                    Path::new(r"C:\pics"),
+                    &entry,
+                    Some(px),
+                    crate::settings::IconSource::Arke,
+                )?;
                 v.media.read(cx).get(&key).map(|img| img.size(0).width.0)
             });
             if let Some(width) = width {

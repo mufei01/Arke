@@ -30,8 +30,9 @@ use crate::explorer::ViewMode;
 use crate::keynav::KeyStop;
 use crate::scrollbar::ScrollbarDrag;
 use crate::settings::{
-    Accent, DarkShade, Density, FolderOrder, Language, LastTabAction, Material, NavScope,
-    NewTabAction, Settings, SettingsStore, SortBy, StartLocation, TabLayout, ThemeMode, Tint,
+    Accent, DarkShade, Density, FolderOrder, IconSource, Language, LastTabAction, Material,
+    NavScope, NewTabAction, Settings, SettingsStore, SortBy, StartLocation, TabLayout, ThemeMode,
+    Tint,
 };
 use crate::text_input::{InputEvent, TextInput};
 use crate::theme::{self, UiFont as _};
@@ -1534,6 +1535,21 @@ impl Workspace {
                 }),
             ),
             card(
+                Icon::ViewGrid,
+                t!("settings.icon_source"),
+                Some(t!("settings.icon_source_desc")),
+                choice(
+                    "icon-source",
+                    &[
+                        (IconSource::Arke, t!("settings.icon_source_arke")),
+                        (IconSource::Windows, t!("settings.icon_source_windows")),
+                    ],
+                    s.icon_source,
+                    |st, v| st.icon_source = v,
+                    ui,
+                ),
+            ),
+            card(
                 Icon::Image,
                 t!("settings.show_thumbnails"),
                 Some(t!("settings.show_thumbnails_desc")),
@@ -1940,12 +1956,12 @@ impl Workspace {
         let mut files = regroup(
             files,
             &[
-                (Some(t!("settings.group_show")), &[0, 2, 1, 5, 6, 7, 8]),
+                (Some(t!("settings.group_show")), &[0, 2, 1, 5, 6, 7, 8, 9]),
                 (
                     Some(t!("settings.group_behavior")),
-                    &[4, 3, 11, 12, 13, 14, 15],
+                    &[4, 3, 12, 13, 14, 15, 16],
                 ),
-                (Some(t!("settings.group_confirm")), &[9, 10]),
+                (Some(t!("settings.group_confirm")), &[10, 11]),
             ],
         );
         let copy_focused = page.copy_input.focus_handle(cx).is_focused(window);

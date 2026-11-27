@@ -5365,7 +5365,7 @@ fn per_file_icon_types_are_asked_per_file() {
     );
     let key = |name: &str, attributes: u32| {
         let entry = Entry::new(name, EntryKind::File, 10, None, attributes);
-        MediaKey::sized(dir, &entry, None).unwrap()
+        MediaKey::sized(dir, &entry, None, crate::settings::IconSource::Arke).unwrap()
     };
     assert_eq!(
         key("plan.dwf", 0).path,
