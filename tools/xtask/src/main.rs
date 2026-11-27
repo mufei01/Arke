@@ -1010,7 +1010,9 @@ mod tests {
 
     #[test]
     fn finds_the_update_key_built_into_arke() {
-        assert_eq!(arke_keys().unwrap().len(), 1);
+        // This fork's releases are signed with its own key while the upstream one stays
+        // trusted, so both are read (update_sig.rs lists them).
+        assert_eq!(arke_keys().unwrap().len(), 2);
     }
 
     /// A key Arke doesn't know stops the release before anything is uploaded.
