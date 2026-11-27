@@ -15,7 +15,12 @@ use minisign_verify::{PublicKey, Signature};
 
 /// Arke's update keys (minisign public keys). While a key is being replaced, the old and the new
 /// one are both here for a few releases.
-const KEYS: [&str; 1] = ["RWTaWSr3SFSSunIocrKdQcaM3w3q2qEHs+gw6rfwWnfmm41uuixOzGNm"];
+const KEYS: [&str; 2] = [
+    // The key releases from this fork are signed with (`MINISIGN_SECRET_KEY` in its release
+    // workflow); the upstream key stays trusted so official releases still verify.
+    "RWSPnRqzJ8H69kKSVgEMjV0+2TAh7AjjFFahT7YBD8eBFZjoNQgp6v2n",
+    "RWTaWSr3SFSSunIocrKdQcaM3w3q2qEHs+gw6rfwWnfmm41uuixOzGNm",
+];
 
 /// Why a download wasn't accepted.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
