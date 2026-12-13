@@ -1,7 +1,8 @@
-# Setup guide presets
+# Welcome page presets
 
-The setup guide's first step ("Where are you coming from?") sets existing Arke settings to the
-out-of-the-box behavior of another file manager. The table for each preset lists every setting it
+The welcome page's first section ("Where are you coming from?") sets existing Arke settings to
+the out-of-the-box behavior of another file manager; on a first run File Explorer's is picked,
+and Get started applies it. The table for each preset lists every setting it
 sets, the value, and what the value is based on. The code is `crates/app/src/onboarding.rs`; a
 preset never sets anything Settings doesn't have.
 
@@ -22,7 +23,7 @@ preset rather than guessed.
 | Arke setting | Value | Basis |
 | --- | --- | --- |
 | Open items with a single click | Off | Fresh-install behavior: Folder Options › "Double-click to open an item (single-click to select)" |
-| Folders | Before files | Fresh-install behavior: sorting by name lists folders first; Explorer has no option to mix them |
+| Folders | Before files | Fresh-install behavior: folders come before files going up and after them going down; Explorer has no option to mix them or to keep them first both ways |
 | Sort by | Name, ascending | Fresh-install behavior |
 | View | Details | Fresh-install behavior for general items folders (Documents, Downloads) |
 | Show hidden items | Off | Documented: hidden items are off until turned on under View › Show ([Microsoft](https://support.microsoft.com/en-us/windows/view-hidden-files-and-folders-in-windows-97fbc472-c603-9d90-91d0-1166d1d9f4b5)) |
@@ -42,7 +43,7 @@ preset rather than guessed.
 | Arke setting | Value | Basis |
 | --- | --- | --- |
 | Open items with a single click | Off | Documented for DC: "A double click is necessary to launch the action (default)" ([DC manual](https://doublecmd.github.io/doc/en/configuration.html)); TC: option documented ([TC wiki, Options](https://www.ghisler.ch/wiki/index.php/Options)) |
-| Folders | Before files | Documented for DC: `gSortFolderMode := sfmSortLikeFileShowFirst` ([DC source, uglobs.pas](https://raw.githubusercontent.com/doublecmd/doublecmd/master/src/uglobs.pas)); TC: option documented ("Sort directories: Always by name / Like files", [TC wiki, Options](https://www.ghisler.ch/wiki/index.php/Options)); directories are listed above files either way |
+| Folders | Always first | Documented for DC: `gSortFolderMode := sfmSortLikeFileShowFirst` ([DC source, uglobs.pas](https://raw.githubusercontent.com/doublecmd/doublecmd/master/src/uglobs.pas)); TC: option documented ("Sort directories: Always by name / Like files", [TC wiki, Options](https://www.ghisler.ch/wiki/index.php/Options)); directories are listed above files either way |
 | Sort by | Name, ascending | Fresh-install behavior of both |
 | View | Details | Fresh-install behavior: the "Full" (columns) view |
 | Show hidden items | Off | Documented for DC: `gShowSystemFiles := False` ([uglobs.pas](https://raw.githubusercontent.com/doublecmd/doublecmd/master/src/uglobs.pas)); TC: author on the forum ([TC forum](https://ghisler.ch/board/viewtopic.php?p=276079)) |
@@ -55,10 +56,14 @@ preset rather than guessed.
 | Tabs and sidebar | Top | Documented for DC: `gDirTabPosition := tbpos_top` ([uglobs.pas](https://raw.githubusercontent.com/doublecmd/doublecmd/master/src/uglobs.pas)); TC: tabs above each panel |
 | Ctrl+T | New tab here | TC: Ctrl+T opens a new tab on the current folder ([Softpanorama](https://softpanorama.org/OFM/Total_commander/folder_tabs.shtml), third party) |
 | Ask before moving to the Recycle Bin | On | Documented for DC: delete confirmations on, "maximum secure behavior is chosen by default" ([DC manual](https://doublecmd.github.io/doc/en/configuration.html), [uglobs.pas](https://raw.githubusercontent.com/doublecmd/doublecmd/master/src/uglobs.pas)); TC asks before deleting out of the box |
+| Dragging files with no key held | Always copy (Shift moves) | Documented for DC: `gDefaultDropEffect := True`, a plain drag copies on any drive ([uglobs.pas](https://raw.githubusercontent.com/doublecmd/doublecmd/master/src/uglobs.pas)). TC: option documented / third party. The official [history.txt](https://www.ghisler.com/history.txt) implies it (a fix where Shift held while dragging "copied instead of moved", so Shift is what moves); that a plain drag copies even on one drive is from forum threads ([p=178899](https://ghisler.ch/board/viewtopic.php?p=178899), [p=317449](https://www.ghisler.ch/board/viewtopic.php?p=317449)), not checked first-hand. No row in Settings yet; the preset is the only way to set it for now |
 
 Not mapped: dual pane (Arke has no setting that opens new tabs split; Ctrl+Shift+S and the tab
 menu still split a tab), the F-key layout (Arke has no keyboard scheme presets; F5 copying to the
-other pane would clash with Refresh), and where TC starts (it varies with "Save on exit").
+other pane would clash with Refresh), where TC starts (it varies with "Save on exit"), and the
+other drag keys: the two differ on Alt (TC moves, DC asks) and on Ctrl (DC moves, TC's isn't
+documented), so Arke's keys stay (Ctrl copies, Alt asks, Ctrl+Shift makes shortcuts, which both
+do too).
 
 ## Directory Opus / XYplorer
 
@@ -67,7 +72,7 @@ Only what both do out of the box.
 | Arke setting | Value | Basis |
 | --- | --- | --- |
 | Open items with a single click | Off | Option documented (single-click is an option in both: [Opus](https://www.gpsoft.com.au/help/opus12/Documents/Folder_Options.htm)); off out of the box |
-| Folders | Before files | Option documented: Opus "sort folders alphabetically" / XYplorer "Sort folders apart" ([Opus](https://www.gpsoft.com.au/help/opus12/documents/FolderOptions/Display1.htm), [XYplorer forum](https://www.xyplorer.com/xyfc/viewtopic.php?p=213988)); folders first out of the box |
+| Folders | Always first | Option documented: Opus "sort folders alphabetically" / XYplorer "Sort folders apart" ([Opus](https://www.gpsoft.com.au/help/opus12/documents/FolderOptions/Display1.htm), [XYplorer forum](https://www.xyplorer.com/xyfc/viewtopic.php?p=213988)); folders first out of the box |
 | Sort by | Name, ascending | Fresh-install behavior of both |
 | View | Details | Fresh-install behavior of both |
 | Show file name extensions | On | Fresh-install behavior of both |

@@ -3,18 +3,22 @@
 //! documented in `docs/integration.md`; Arke has no code for any single tool.
 //!
 //! Two channels carry the same JSON:
-//! - `WM_COPYDATA` sent to an `ArkeWindow` (`gpui_windows::set_copydata_handler`). It is answered
-//!   inside the window procedure, where GPUI may be in the middle of anything.
+//! - A message sent to one of Arke's windows (Windows: `WM_COPYDATA` to an `ArkeWindow`, see
+//!   `platform::sys::serve_window_requests`). It is answered inside the window procedure, where
+//!   GPUI may be in the middle of anything.
 //! - `arke.exe --api <json>`, through the single instance pipe (`instance.rs`), answered on the
 //!   pipe thread.
 //!
 //! Neither may touch GPUI, so both answer from a snapshot each window keeps fresh as it renders
 //! ([`publish`]), and `open` and `run` are checked as far as they can be there and then queued
-//! for the UI thread ([`Action`]), with `{"v":1,"ok":true}` as the reply at once.
+//! for the UI thread ([`Action`]), with `{"v":1,"ok":true}` as the reply at once. `search` asks
+//! the computer index the app published (`global_search::search_published`) on a helper thread,
+//! and is answered with its hits when they arrive, or `unavailable` after [`SEARCH_TIMEOUT`].
 
 use std::collections::{BTreeMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use parking_lot::Mutex;
@@ -88,9 +92,6 @@ pub(crate) const VERSION: u64 = 1;
 /// Past that the path is taken as it is, and opening it shows what went wrong.
 const PROBE_TIMEOUT: Duration = Duration::from_millis(500);
 
-/// The class of Arke's normal windows (`third_party/gpui-pre-windows`).
-const WINDOW_CLASS: &str = "ArkeWindow";
-
 // ─── Requests
 
 /// A parsed request.
@@ -111,7 +112,22 @@ pub(crate) enum Request {
     Run {
         id: String,
     },
+    /// A search of the whole computer's index, as the This PC search runs it
+    Search {
+        /// Arke's own search syntax (`report ext:pdf`)
+        query: String,
+        /// Most hits to return, 1 to [`MAX_SEARCH_LIMIT`]
+        limit: usize,
+    },
 }
+
+/// How many hits a `search` returns when it doesn't say.
+const DEFAULT_SEARCH_LIMIT: usize = 50;
+/// The most hits one `search` returns; a larger `limit` is cut to this.
+const MAX_SEARCH_LIMIT: usize = 1_000;
+/// How long a `search` may take before it is answered as `unavailable`. Shorter than the
+/// command line's wait for Arke's reply ([`crate::instance::CLIENT_TIMEOUT`]).
+const SEARCH_TIMEOUT: Duration = Duration::from_millis(2_000);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum ErrorCode {
@@ -125,7 +141,8 @@ pub(crate) enum ErrorCode {
     NotAllowed,
     /// `open` of a path that doesn't exist
     NotFound,
-    /// `arke.exe --api` only: Arke is running but didn't answer in time
+    /// `arke.exe --api`: Arke is running but didn't answer in time, or isn't running for a
+    /// request that needs it (`search`); `search`: the computer index is off or not built yet
     Unavailable,
 }
 
@@ -205,11 +222,44 @@ pub(crate) fn parse(bytes: &[u8]) -> Result<Request, ApiError> {
             None => Err(bad("\"id\" is missing")),
             Some(_) => Err(bad("\"id\" is not a string")),
         },
+        "search" => parse_search(object),
         other => Err(ApiError::new(
             ErrorCode::UnknownCommand,
             format!("unknown cmd \"{other}\""),
         )),
     }
+}
+
+fn parse_search(object: &Map<String, Value>) -> Result<Request, ApiError> {
+    let query = match object.get("query") {
+        Some(Value::String(query)) if !query.trim().is_empty() => query.clone(),
+        Some(Value::String(_)) => return Err(bad("\"query\" is empty")),
+        None => return Err(bad("\"query\" is missing")),
+        Some(_) => return Err(bad("\"query\" is not a string")),
+    };
+    let limit = match object.get("limit") {
+        None | Some(Value::Null) => DEFAULT_SEARCH_LIMIT,
+        // A larger one is cut, not refused.
+        Some(Value::Number(n)) => match (n.as_u64(), n.as_i64()) {
+            (Some(0), _) | (None, Some(_)) => return Err(bad("\"limit\" is less than 1")),
+            (Some(limit), _) => {
+                usize::try_from(limit).map_or(MAX_SEARCH_LIMIT, |l| l.min(MAX_SEARCH_LIMIT))
+            }
+            (None, None) => return Err(bad("\"limit\" is not a whole number")),
+        },
+        Some(_) => return Err(bad("\"limit\" is not a number")),
+    };
+    match object.get("scope") {
+        None | Some(Value::Null) => {}
+        Some(Value::String(scope)) if scope == "computer" => {}
+        Some(Value::String(scope)) => {
+            return Err(bad(format!(
+                "\"scope\" \"{scope}\" is not supported, only \"computer\""
+            )));
+        }
+        Some(_) => return Err(bad("\"scope\" is not a string")),
+    }
+    Ok(Request::Search { query, limit })
 }
 
 fn parse_open(object: &Map<String, Value>) -> Result<Request, ApiError> {
@@ -268,6 +318,13 @@ pub(crate) fn encode_request(request: &Request) -> String {
             "select": select,
         }),
         Request::Run { id } => json!({ "v": VERSION, "cmd": "run", "id": id }),
+        Request::Search { query, limit } => json!({
+            "v": VERSION,
+            "cmd": "search",
+            "query": query,
+            "limit": limit,
+            "scope": "computer",
+        }),
     };
     value.to_string()
 }
@@ -421,6 +478,34 @@ pub(crate) enum Probe {
 pub(crate) trait Env {
     fn snapshot(&self) -> Snapshot;
     fn probe(&self, path: &Path) -> Probe;
+    /// The best `limit` items of the whole computer's index that match `query`, in the order the
+    /// This PC search shows them. Runs on the thread that answers (never the UI thread's own
+    /// work), so it must not touch GPUI.
+    fn search(&self, query: &str, limit: usize) -> Result<Vec<Hit>, ApiError>;
+}
+
+/// One item a `search` found.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct Hit {
+    pub(crate) path: PathBuf,
+    pub(crate) is_dir: bool,
+    /// `None` for a folder, or when the index doesn't know
+    pub(crate) size: Option<u64>,
+}
+
+/// The `search` reply.
+fn search_json(hits: &[Hit]) -> Value {
+    let hits: Vec<Value> = hits
+        .iter()
+        .map(|hit| {
+            json!({
+                "path": hit.path.to_string_lossy(),
+                "is_dir": hit.is_dir,
+                "size": hit.size,
+            })
+        })
+        .collect();
+    json!({ "v": VERSION, "hits": hits })
 }
 
 /// A reply and the work it promised.
@@ -452,6 +537,17 @@ fn respond(
     match request {
         Request::State { selection } => Ok((state_json(&env.snapshot(), selection), None)),
         Request::Commands => Ok((commands_json(), None)),
+        Request::Search { query, limit } => {
+            // A `WM_COPYDATA` is answered in the window procedure, on the UI thread, which a
+            // query must never hold: only the pipe (`arke.exe --api`) searches.
+            if matches!(target, Target::Window(_)) {
+                return Err(ApiError::new(
+                    ErrorCode::Unavailable,
+                    "search is not answered over WM_COPYDATA, use arke.exe --api or its pipe",
+                ));
+            }
+            Ok((search_json(&env.search(&query, limit)?), None))
+        }
         Request::Open {
             path,
             new_tab,
@@ -522,11 +618,43 @@ struct Live;
 
 impl Env for Live {
     fn snapshot(&self) -> Snapshot {
-        snapshot(Some(z_order().as_slice()))
+        snapshot(Some(
+            crate::platform::sys::windows_front_to_back().as_slice(),
+        ))
     }
 
     fn probe(&self, path: &Path) -> Probe {
         probe(path)
+    }
+
+    /// Asks the index on a helper thread of its own, so a slow query can't hold the caller (a
+    /// window procedure, a pipe thread) past [`SEARCH_TIMEOUT`]; the query is told to stop then.
+    fn search(&self, query: &str, limit: usize) -> Result<Vec<Hit>, ApiError> {
+        let unavailable = |why: &str| ApiError::new(ErrorCode::Unavailable, why);
+        let (tx, rx) = flume::bounded(1);
+        let cancel = Arc::new(AtomicBool::new(false));
+        let (owned, flag) = (query.to_owned(), Arc::clone(&cancel));
+        std::thread::Builder::new()
+            .name("api-search".into())
+            .spawn(move || {
+                let _ = tx.send(crate::global_search::search_published(&owned, limit, &flag));
+            })
+            .map_err(|e| unavailable(&format!("could not start the search: {e}")))?;
+        let Ok(found) = rx.recv_timeout(SEARCH_TIMEOUT) else {
+            cancel.store(true, Ordering::Relaxed);
+            return Err(unavailable("the search did not finish in time"));
+        };
+        match found {
+            Ok(hits) => Ok(hits
+                .into_iter()
+                .map(|hit| Hit {
+                    size: (!hit.is_dir).then_some(hit.size),
+                    path: hit.path,
+                    is_dir: hit.is_dir,
+                })
+                .collect()),
+            Err(why) => Err(unavailable(why.message())),
+        }
     }
 }
 
@@ -540,6 +668,11 @@ impl Env for NotRunning {
 
     fn probe(&self, path: &Path) -> Probe {
         probe(path)
+    }
+
+    fn search(&self, _: &str, _: usize) -> Result<Vec<Hit>, ApiError> {
+        // The computer index lives in a running Arke (and `arke.exe --api` never reads it).
+        Err(ApiError::new(ErrorCode::Unavailable, "Arke is not running"))
     }
 }
 
@@ -598,7 +731,7 @@ pub(crate) enum Location {
     Other,
 }
 
-/// A page over a pane (`workspace_pages.rs`).
+/// A page over a pane (`workspace/pages.rs`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Page {
     Home,
@@ -643,32 +776,129 @@ pub(crate) struct TabInput<'a> {
     pub(crate) active_pane: usize,
 }
 
-/// What a pane's state is made from, cheap to take every frame: when it is the same as last
-/// time, the selection isn't listed again.
-#[derive(Clone, Debug, PartialEq, Eq)]
+/// What a pane's state is made from. Every frame compares it with the pane in place
+/// ([`Self::matches`]), which reads a few numbers and one path and builds nothing; only when
+/// something moved is the state built again and the key taken anew.
+#[derive(Debug)]
 struct PaneKey {
-    location: Location,
-    selected: usize,
-    cursor: Option<Arc<str>>,
+    spot: Spot,
+    /// The selection's revision, which every change to it moves (names, cursor, anchor): which
+    /// names are selected, without walking them however many there are.
+    selection: u64,
     /// The listing (its order is the selection's order): its generation and version, which every
     /// change bumps (the list itself can change in place, at the same address).
     entries: (u64, u64),
-    /// Which names are selected, for selections up to [`HASHED_MAX`] items
-    names: usize,
-    /// Search results shown: the hits, the cursor, and what is selected in them (picked, how
-    /// many, which, as for `names`).
-    search: Option<(usize, Option<usize>, bool, usize, usize)>,
+    /// Search results shown: see [`SearchKey`].
+    search: Option<SearchKey>,
 }
 
-/// Up to this many selected items, which ones they are is part of [`PaneKey`]; past it only
-/// how many (and the cursor), so a frame never walks a huge selection.
-const HASHED_MAX: usize = 4096;
+/// Search results shown: the hits (by address), the cursor, whether the user picked a
+/// selection, and that selection's revision.
+type SearchKey = (usize, Option<usize>, bool, u64);
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+/// Where a pane is, as [`location_of`] reads it: what the location is made from (the path, not
+/// the URL a server's location is written as), so a frame compares it without building it.
+#[derive(Debug)]
+enum Spot {
+    Page(Page),
+    Search {
+        path: Option<PathBuf>,
+        query: String,
+    },
+    Path(Option<PathBuf>),
+}
+
+impl Spot {
+    fn of(pane: &PaneInput<'_>) -> Self {
+        if let Some(page) = pane.page {
+            return Self::Page(page);
+        }
+        let explorer = pane.explorer;
+        if searching(explorer) {
+            return Self::Search {
+                path: search_root(explorer).map(Path::to_path_buf),
+                query: explorer.query.clone(),
+            };
+        }
+        Self::Path(explorer.display_path().map(Path::to_path_buf))
+    }
+
+    /// Whether `pane` is still where this says, compared in place.
+    fn is(&self, pane: &PaneInput<'_>) -> bool {
+        let explorer = pane.explorer;
+        match (self, pane.page) {
+            (Self::Page(was), Some(now)) => *was == now,
+            (Self::Page(_), None) | (Self::Search { .. } | Self::Path(_), Some(_)) => false,
+            (Self::Search { path, query }, None) => {
+                searching(explorer)
+                    && *query == explorer.query
+                    && path.as_deref() == search_root(explorer)
+            }
+            (Self::Path(path), None) => {
+                !searching(explorer) && path.as_deref() == explorer.display_path()
+            }
+        }
+    }
+}
+
+impl PaneKey {
+    fn of(pane: &PaneInput<'_>) -> Self {
+        let explorer = pane.explorer;
+        Self {
+            spot: Spot::of(pane),
+            selection: explorer.selection.revision(),
+            entries: entries_key(explorer),
+            search: search_key(explorer),
+        }
+    }
+
+    /// Whether the key taken now would be this one.
+    fn matches(&self, pane: &PaneInput<'_>) -> bool {
+        let explorer = pane.explorer;
+        self.selection == explorer.selection.revision()
+            && self.entries == entries_key(explorer)
+            && self.search == search_key(explorer)
+            && self.spot.is(pane)
+    }
+}
+
+#[derive(Debug)]
 struct WindowKey {
     hwnd: isize,
     active_tab: usize,
     tabs: Vec<(usize, Vec<PaneKey>)>,
+}
+
+impl WindowKey {
+    fn of(hwnd: isize, active_tab: usize, tabs: &[TabInput<'_>]) -> Self {
+        Self {
+            hwnd,
+            active_tab,
+            tabs: tabs
+                .iter()
+                .map(|tab| (tab.active_pane, tab.panes.iter().map(PaneKey::of).collect()))
+                .collect(),
+        }
+    }
+
+    /// Whether the key taken now would be this one, compared in place.
+    fn matches(&self, hwnd: isize, active_tab: usize, tabs: &[TabInput<'_>]) -> bool {
+        self.hwnd == hwnd
+            && self.active_tab == active_tab
+            && self.tabs.len() == tabs.len()
+            && self
+                .tabs
+                .iter()
+                .zip(tabs)
+                .all(|((active_pane, panes), tab)| {
+                    *active_pane == tab.active_pane
+                        && panes.len() == tab.panes.len()
+                        && panes
+                            .iter()
+                            .zip(&tab.panes)
+                            .all(|(key, pane)| key.matches(pane))
+                })
+    }
 }
 
 struct Published {
@@ -681,7 +911,7 @@ static WINDOWS: Mutex<BTreeMap<u64, Published>> = Mutex::new(BTreeMap::new());
 
 /// The pane is showing search results.
 fn searching(explorer: &Explorer) -> bool {
-    explorer.search_mode && !explorer.query.trim().is_empty()
+    explorer.search.mode && !explorer.query.trim().is_empty()
 }
 
 fn location_of(pane: &PaneInput<'_>) -> Location {
@@ -693,16 +923,8 @@ fn location_of(pane: &PaneInput<'_>) -> Location {
     }
     let explorer = pane.explorer;
     if searching(explorer) {
-        let path = match explorer.scope() {
-            Scope::Computer => None,
-            Scope::Here | Scope::Subfolders => explorer
-                .search_results
-                .as_ref()
-                .map(|r| r.root.clone())
-                .or_else(|| explorer.display_path().map(Path::to_path_buf)),
-        };
         return Location::Search {
-            path,
+            path: search_root(explorer).map(Path::to_path_buf),
             query: explorer.query.clone(),
         };
     }
@@ -710,6 +932,19 @@ fn location_of(pane: &PaneInput<'_>) -> Location {
         Some(path) if arke_core::remote::is_remote(path) => Location::Remote(remote_text(path)),
         Some(path) => Location::Folder(path.to_path_buf()),
         None => Location::Other,
+    }
+}
+
+/// What a search searches: `None` for the whole PC.
+fn search_root(explorer: &Explorer) -> Option<&Path> {
+    match explorer.active_scope() {
+        Scope::Computer => None,
+        Scope::Here | Scope::Subfolders => explorer
+            .search
+            .results
+            .as_ref()
+            .map(|r| r.root.as_path())
+            .or_else(|| explorer.display_path()),
     }
 }
 
@@ -729,45 +964,30 @@ fn path_text(path: &Path) -> String {
     }
 }
 
-/// Which names `selection` has, for selections up to [`HASHED_MAX`] items (0 past it).
-fn names_hash(selection: &arke_core::Selection) -> usize {
-    if selection.len() <= HASHED_MAX {
-        selection.names().fold(0usize, |hash, name| {
-            hash ^ (Arc::as_ptr(name).cast::<u8>() as usize)
-        })
-    } else {
-        0
-    }
+/// The listing's generation and version (see [`PaneKey::entries`]).
+fn entries_key(explorer: &Explorer) -> (u64, u64) {
+    explorer
+        .model
+        .as_ref()
+        .map_or((0, 0), |m| (m.generation, m.version))
 }
 
-fn pane_key(pane: &PaneInput<'_>) -> PaneKey {
-    let explorer = pane.explorer;
-    let selection = &explorer.selection;
-    let names = names_hash(selection);
+/// See [`SearchKey`]; `None` while no search results are shown.
+fn search_key(explorer: &Explorer) -> Option<SearchKey> {
     let pick = &explorer.search_pick;
-    PaneKey {
-        location: location_of(pane),
-        selected: selection.len(),
-        cursor: selection.cursor().cloned(),
-        entries: explorer
-            .model
-            .as_ref()
-            .map_or((0, 0), |m| (m.generation, m.version)),
-        names,
-        search: explorer
-            .search_results
-            .as_ref()
-            .filter(|_| searching(explorer))
-            .map(|r| {
-                (
-                    Arc::as_ptr(&r.hits) as usize,
-                    explorer.search_cursor,
-                    pick.picked,
-                    pick.selection.len(),
-                    names_hash(&pick.selection),
-                )
-            }),
-    }
+    explorer
+        .search
+        .results
+        .as_ref()
+        .filter(|_| searching(explorer))
+        .map(|r| {
+            (
+                Arc::as_ptr(&r.hits) as usize,
+                explorer.search.cursor,
+                pick.picked,
+                pick.selection.revision(),
+            )
+        })
 }
 
 /// The selection as full paths: the items selected in list order, or in a search the results
@@ -808,22 +1028,21 @@ fn selection_of(pane: &PaneInput<'_>) -> Vec<String> {
         .collect()
 }
 
-/// Keeps the state of one window fresh; called as it renders. Cheap when nothing changed.
-pub(crate) fn publish(window: u64, hwnd: isize, active_tab: usize, tabs: &[TabInput<'_>]) {
-    let key = WindowKey {
-        hwnd,
-        active_tab,
-        tabs: tabs
-            .iter()
-            .map(|tab| (tab.active_pane, tab.panes.iter().map(pane_key).collect()))
-            .collect(),
-    };
-    let same = WINDOWS.lock().get(&window).is_some_and(|p| p.key == key);
+/// Keeps the state of one window fresh; called as it renders. When nothing it is made from
+/// changed (nearly every frame) nothing is built: the last key is compared with the panes in
+/// place. Returns whether the state was built and published again.
+pub(crate) fn publish(window: u64, hwnd: isize, active_tab: usize, tabs: &[TabInput<'_>]) -> bool {
+    let same = WINDOWS
+        .lock()
+        .get(&window)
+        .is_some_and(|p| p.key.matches(hwnd, active_tab, tabs));
     if same {
-        return;
+        return false;
     }
+    let key = WindowKey::of(hwnd, active_tab, tabs);
     let state = Arc::new(window_state(hwnd, active_tab, tabs));
     WINDOWS.lock().insert(window, Published { key, state });
+    true
 }
 
 /// A window's state, selections listed.
@@ -875,44 +1094,6 @@ pub(crate) fn snapshot(order: Option<&[isize]>) -> Snapshot {
         windows.sort_by_key(|w| order.iter().position(|h| *h == w.hwnd));
     }
     Snapshot { windows }
-}
-
-/// This process's `ArkeWindow`s, front to back.
-fn z_order() -> Vec<isize> {
-    use windows::Win32::Foundation::{HWND, LPARAM};
-    use windows::Win32::UI::WindowsAndMessaging::{
-        EnumWindows, GetClassNameW, GetWindowThreadProcessId,
-    };
-    use windows::core::BOOL;
-
-    unsafe extern "system" fn each(hwnd: HWND, lparam: LPARAM) -> BOOL {
-        let mut pid = 0u32;
-        // SAFETY: hwnd comes from EnumWindows; pid is a valid out pointer.
-        unsafe { GetWindowThreadProcessId(hwnd, Some(&raw mut pid)) };
-        if pid != std::process::id() {
-            return BOOL(1);
-        }
-        let mut class = [0u16; 64];
-        // SAFETY: hwnd comes from EnumWindows; class is writable for its length.
-        let len = unsafe { GetClassNameW(hwnd, &mut class) };
-        let ours = usize::try_from(len)
-            .ok()
-            .and_then(|len| class.get(..len))
-            .is_some_and(|name| String::from_utf16_lossy(name) == WINDOW_CLASS);
-        if ours {
-            // SAFETY: lparam is the &mut Vec passed below, valid until EnumWindows returns.
-            let found = unsafe { &mut *(lparam.0 as *mut Vec<isize>) };
-            found.push(hwnd.0 as isize);
-        }
-        BOOL(1)
-    }
-
-    let mut found: Vec<isize> = Vec::new();
-    // SAFETY: the callback only uses the address of `found` while EnumWindows runs.
-    unsafe {
-        let _ = EnumWindows(Some(each), LPARAM((&raw mut found) as isize));
-    }
-    found
 }
 
 // ─── Command line
@@ -988,6 +1169,45 @@ mod tests {
         fn probe(&self, _: &Path) -> Probe {
             self.probe
         }
+
+        fn search(&self, _: &str, _: usize) -> Result<Vec<Hit>, ApiError> {
+            Ok(Vec::new())
+        }
+    }
+
+    /// A computer index of a few items, which notes what it was asked and on which thread.
+    struct FakeIndex {
+        asked: Mutex<Vec<(String, usize, std::thread::ThreadId)>>,
+        /// `Err` for an index that is off or still being built
+        index: Result<Vec<Hit>, &'static str>,
+    }
+
+    impl Env for FakeIndex {
+        fn snapshot(&self) -> Snapshot {
+            Snapshot::default()
+        }
+
+        fn probe(&self, _: &Path) -> Probe {
+            Probe::Unknown
+        }
+
+        fn search(&self, query: &str, limit: usize) -> Result<Vec<Hit>, ApiError> {
+            self.asked
+                .lock()
+                .push((query.to_owned(), limit, std::thread::current().id()));
+            match &self.index {
+                Ok(hits) => Ok(hits.iter().take(limit).cloned().collect()),
+                Err(why) => Err(ApiError::new(ErrorCode::Unavailable, *why)),
+            }
+        }
+    }
+
+    fn hit(path: &str, is_dir: bool, size: Option<u64>) -> Hit {
+        Hit {
+            path: PathBuf::from(path),
+            is_dir,
+            size,
+        }
     }
 
     fn env(probe: Probe) -> Fake {
@@ -1013,6 +1233,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(not(windows), ignore = "written with Windows paths")]
     fn requests_parse() {
         assert_eq!(
             parse(br#"{"v":1,"cmd":"state","extra":[1,2]}"#),
@@ -1061,6 +1282,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(not(windows), ignore = "written with Windows paths")]
     fn every_error_code() {
         for request in [
             "not json",
@@ -1076,6 +1298,16 @@ mod tests {
             r#"{"v":1,"cmd":"open","path":"C:\\x","select":[1]}"#,
             r#"{"v":1,"cmd":"open","path":"relative\\x"}"#,
             r#"{"v":1,"cmd":"run"}"#,
+            r#"{"v":1,"cmd":"search"}"#,
+            r#"{"v":1,"cmd":"search","query":""}"#,
+            r#"{"v":1,"cmd":"search","query":"  "}"#,
+            r#"{"v":1,"cmd":"search","query":5}"#,
+            r#"{"v":1,"cmd":"search","query":"a","limit":0}"#,
+            r#"{"v":1,"cmd":"search","query":"a","limit":-3}"#,
+            r#"{"v":1,"cmd":"search","query":"a","limit":2.5}"#,
+            r#"{"v":1,"cmd":"search","query":"a","limit":"9"}"#,
+            r#"{"v":1,"cmd":"search","query":"a","scope":"folder"}"#,
+            r#"{"v":1,"cmd":"search","query":"a","scope":1}"#,
         ] {
             assert_eq!(code(request), "bad_request", "{request}");
         }
@@ -1094,6 +1326,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(not(windows), ignore = "written with Windows paths")]
     fn open_queues_the_folder_and_what_to_select() {
         let (value, action) = reply(
             r#"{"v":1,"cmd":"open","path":"C:\\work","new_tab":true,"select":["a.txt"]}"#,
@@ -1272,6 +1505,10 @@ mod tests {
             Request::Run {
                 id: "refresh".into(),
             },
+            Request::Search {
+                query: "報告 ext:pdf".into(),
+                limit: 7,
+            },
         ] {
             assert_eq!(parse(encode_request(&request).as_bytes()), Ok(request));
         }
@@ -1291,6 +1528,168 @@ mod tests {
             "{}",
             path.display()
         );
+    }
+
+    #[test]
+    fn search_requests_parse_with_defaults_and_a_capped_limit() {
+        let search = |json: &str| parse(json.as_bytes());
+        let request = |query: &str, limit: usize| -> Result<Request, ApiError> {
+            Ok(Request::Search {
+                query: query.into(),
+                limit,
+            })
+        };
+        assert_eq!(
+            search(r#"{"v":1,"cmd":"search","query":"report ext:pdf"}"#),
+            request("report ext:pdf", 50)
+        );
+        assert_eq!(
+            search(
+                r#"{"v":1,"cmd":"search","query":"report ext:pdf","limit":50,"scope":"computer"}"#
+            ),
+            request("report ext:pdf", 50)
+        );
+        // `null` is as good as leaving it out.
+        assert_eq!(
+            search(r#"{"v":1,"cmd":"search","query":"a","limit":null,"scope":null}"#),
+            request("a", 50)
+        );
+        assert_eq!(
+            search(r#"{"v":1,"cmd":"search","query":"a","limit":1}"#),
+            request("a", 1)
+        );
+        assert_eq!(
+            search(r#"{"v":1,"cmd":"search","query":"a","limit":1000}"#),
+            request("a", 1000)
+        );
+        // Larger is cut to 1000, not refused, however large.
+        assert_eq!(
+            search(r#"{"v":1,"cmd":"search","query":"a","limit":1001}"#),
+            request("a", 1000)
+        );
+        assert_eq!(
+            search(r#"{"v":1,"cmd":"search","query":"a","limit":18446744073709551615}"#),
+            request("a", 1000)
+        );
+        // The query is kept as written.
+        assert_eq!(
+            search(r#"{"v":1,"cmd":"search","query":" size:>1mb dm:today "}"#),
+            request(" size:>1mb dm:today ", 50)
+        );
+    }
+
+    #[test]
+    fn search_replies_have_hits_and_no_ok() {
+        let index = FakeIndex {
+            asked: Mutex::new(Vec::new()),
+            index: Ok(vec![
+                hit(r"C:\docs\report.pdf", false, Some(12345)),
+                hit(r"C:\docs\reports", true, None),
+            ]),
+        };
+        let answer = answer(
+            br#"{"v":1,"cmd":"search","query":"report"}"#,
+            Target::LastUsed,
+            &index,
+        );
+        assert!(answer.action.is_none());
+        assert!(!is_error(&answer.reply));
+        assert_eq!(
+            serde_json::from_slice::<Value>(&answer.reply).unwrap(),
+            json!({
+                "v": 1,
+                "hits": [
+                    { "path": r"C:\docs\report.pdf", "is_dir": false, "size": 12345 },
+                    { "path": r"C:\docs\reports", "is_dir": true, "size": null },
+                ],
+            })
+        );
+        // Nothing found is an empty list, not an error.
+        let empty = search_json(&[]);
+        assert_eq!(empty, json!({ "v": 1, "hits": [] }));
+        assert_eq!(index.asked.lock()[0].0, "report");
+        assert_eq!(index.asked.lock()[0].1, 50);
+    }
+
+    #[test]
+    fn a_search_is_answered_from_the_index_without_the_ui_thread() {
+        let index = Arc::new(FakeIndex {
+            asked: Mutex::new(Vec::new()),
+            index: Ok((0..5)
+                .map(|n| hit(&format!(r"C:\x\{n}.txt"), false, Some(n)))
+                .collect()),
+        });
+        let caller = std::thread::current().id();
+        // The window procedure and the pipe thread answer on threads of their own; the answer
+        // needs nothing but the index (no GPUI context is made here).
+        let on_pipe_thread = Arc::clone(&index);
+        let reply = std::thread::spawn(move || {
+            answer(
+                br#"{"v":1,"cmd":"search","query":"x","limit":3}"#,
+                Target::LastUsed,
+                &*on_pipe_thread,
+            )
+            .reply
+        })
+        .join()
+        .unwrap();
+        let value: Value = serde_json::from_slice(&reply).unwrap();
+        assert_eq!(value["hits"].as_array().unwrap().len(), 3);
+        assert_eq!(value["hits"][2]["path"], r"C:\x\2.txt");
+        let asked = index.asked.lock();
+        assert_eq!(asked.len(), 1);
+        assert_eq!((asked[0].0.as_str(), asked[0].1), ("x", 3));
+        assert_ne!(asked[0].2, caller, "asked from the thread that answered");
+    }
+
+    #[test]
+    fn a_search_over_wm_copydata_is_not_run() {
+        let index = FakeIndex {
+            asked: Mutex::new(Vec::new()),
+            index: Ok(vec![hit(r"C:\a.txt", false, Some(1))]),
+        };
+        let answer = answer(
+            br#"{"v":1,"cmd":"search","query":"a"}"#,
+            Target::Window(0x1234),
+            &index,
+        );
+        let value: Value = serde_json::from_slice(&answer.reply).unwrap();
+        assert_eq!(value["error"]["code"], "unavailable");
+        assert!(
+            value["error"]["message"]
+                .as_str()
+                .unwrap()
+                .contains("--api")
+        );
+        assert!(index.asked.lock().is_empty(), "the index was not asked");
+    }
+
+    #[test]
+    fn a_search_without_an_index_is_unavailable() {
+        for why in ["the computer index is off", "still being built"] {
+            let index = FakeIndex {
+                asked: Mutex::new(Vec::new()),
+                index: Err(why),
+            };
+            let answer = answer(
+                br#"{"v":1,"cmd":"search","query":"x"}"#,
+                Target::LastUsed,
+                &index,
+            );
+            assert!(is_error(&answer.reply));
+            let value: Value = serde_json::from_slice(&answer.reply).unwrap();
+            assert_eq!(value["error"]["code"], "unavailable");
+            assert_eq!(value["error"]["message"], why);
+        }
+        // `arke.exe --api` with no Arke running: there is no index to ask.
+        let answer = answer(
+            br#"{"v":1,"cmd":"search","query":"x"}"#,
+            Target::LastUsed,
+            &NotRunning,
+        );
+        let value: Value = serde_json::from_slice(&answer.reply).unwrap();
+        assert_eq!(value["error"]["code"], "unavailable");
+        assert!(answer.action.is_none());
     }
 
     #[test]

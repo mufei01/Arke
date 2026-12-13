@@ -2,13 +2,7 @@
 //! [`Portable`] trait the WPD backend implements, so everything above it is tested without a
 //! phone.
 
-#![allow(
-    clippy::unwrap_used,
-    clippy::expect_used,
-    clippy::panic,
-    missing_docs,
-    reason = "test support: a failure should stop the test"
-)]
+#![expect(missing_docs, reason = "test support: a failure should stop the test")]
 
 use std::collections::BTreeMap;
 use std::io::Write;
@@ -234,6 +228,42 @@ mod tests {
         let dest = tmp_dir.path().join("copy.jpg");
         remotes.download_file(&photo, &dest, &NoProgress).unwrap();
         assert_eq!(std::fs::read(&dest).unwrap(), b"jpeg bytes");
+    }
+
+    /// A listing keeps only names of items in the folder; ones that would be a path, or empty,
+    /// are left out.
+    #[test]
+    fn a_listing_leaves_out_names_that_are_not_names() {
+        let devices = Arc::new(FakeDevices::default());
+        devices.plug(
+            "odd",
+            "Odd",
+            Node::folder([(
+                "Storage",
+                Node::folder([
+                    ("ok.txt", Node::file(b"x")),
+                    ("..", Node::file(b"x")),
+                    ("", Node::file(b"x")),
+                    ("a/b", Node::file(b"x")),
+                    (r"..\..\c", Node::file(b"x")),
+                    ("d\0e", Node::file(b"x")),
+                ]),
+            )]),
+        );
+        let remotes = Remotes::new(RemotesConfig {
+            known_hosts: None,
+            cache_dir: std::env::temp_dir().join(format!("arke-mtp-odd-{}", std::process::id())),
+            secrets: Arc::new(crate::creds::NoSecrets),
+            transport: Arc::new(NoHttp),
+            portable: Arc::clone(&devices) as Arc<dyn Portable>,
+        });
+        let names: Vec<String> = remotes
+            .list(&url("mtp://odd/Storage"))
+            .unwrap()
+            .iter()
+            .map(|e| e.name.to_string())
+            .collect();
+        assert_eq!(names, ["ok.txt"]);
     }
 
     /// Nothing on the phone changes in this version.

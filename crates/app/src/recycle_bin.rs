@@ -6,31 +6,61 @@
 //! Cancel in a toast, listed in the operation center, items that fail named in an error toast while
 //! the rest go. Name conflicts on restore are left to Windows. Listing, restore and delete run in
 //! the background.
+//!
+//! A big bin (tens of thousands of items) is listed a batch at a time (#660): the first items show
+//! as soon as they are read, and the rest are sorted in as they come, a few times a second. Only
+//! Restore all and Empty wait for the whole list, since they act on all of it. A listing that
+//! fails or dies ends the loading with what went wrong, never leaving "Loading" up.
+//!
+//! Items can also be moved out of the bin as File Explorer does (#739): dragged to a folder (the
+//! sidebar, a tab, the desktop: a drag that leaves the window goes on in Windows with the shell's
+//! own items, offered as a move only), or cut (Ctrl+X) and pasted into a folder, which restores
+//! them there instead of where they were deleted from. There is no copy. The rows show the
+//! thumbnails and icons of the `$R` files, asked of the shared media cache (#372).
+//!
+//! The search box in the page's title row filters the list by name and by original location
+//! (#559), through the interface every page's box goes through (`page_filter.rs`). Restore all and
+//! Empty still act on the whole bin, as their confirmations say.
 
+use std::cell::Cell;
 use std::collections::BTreeSet;
 use std::ops::Range;
 use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
 
 use gpui::{
-    AnimationExt, AnyElement, App, ClickEvent, Context, EventEmitter, FocusHandle, Focusable,
-    KeyBinding, MouseButton, MouseDownEvent, Pixels, Point, ScrollStrategy, SharedString,
-    Subscription, UniformListScrollHandle, Window, actions, anchored, deferred, div, point,
+    AnimationExt, AnyElement, App, Bounds, ClickEvent, Context, DispatchPhase, Entity,
+    EventEmitter, FocusHandle, Focusable, KeyBinding, KeyDownEvent, MouseButton, MouseDownEvent,
+    MouseMoveEvent, MouseUpEvent, Pixels, Point, ScrollStrategy, SharedString, Subscription,
+    UniformListScrollHandle, WeakEntity, Window, actions, anchored, canvas, deferred, div, point,
     prelude::*, px, svg, uniform_list,
 };
 use rust_i18n::t;
 
 use arke_core::filetype::{FileKind, kind_for_extension};
+use arke_core::filter::FieldMatch;
 use arke_core::format::{format_count, format_size};
+use arke_core::{Entry, EntryKind};
 
 use crate::a11y::A11yExt as _;
 use crate::assets::Icon;
-use crate::explorer::{Explorer, kind_icon, spawn_thread};
+use crate::explorer::{
+    ConfirmButton, ConfirmKeys, Cues, DragPreview, DraggedFiles, Explorer, MenuConfirm,
+    MenuDismiss, MenuDown, MenuEnd, MenuHome, MenuLeft, MenuRight, MenuUp, RecycledDrag,
+    access_key_text, access_text, assign_access, confirm_keys, entry_visual, spawn_thread,
+};
+use crate::media::MediaKey;
 use crate::op_center::OpCenter;
+use crate::page_filter::{FilterItems, FilterPage, FilterTarget, ItemFilter, SearchBox};
 use crate::scrollbar::ScrollbarDrag;
-use crate::shell::{OpOutcome, OpProgress, RecycledItem, Shell, ShellError};
-use crate::theme;
+use crate::shell::WindowRef;
+use crate::shell::{Access, ItemFailure, OpOutcome, OpProgress, RecycledItem, Shell, ShellError};
+use crate::theme::{self, UiFont as _};
+
+mod admin;
 
 /// Permanent delete's name in the operation center and its toast (locale key)
 const PURGE_VERB: &str = "op.delete_permanently";
@@ -41,20 +71,34 @@ actions!(
         RecycleClose,
         RecycleSelectAll,
         RecyclePurge,
+        /// Ctrl+X: cut the selection, to paste it into a folder (restoring it there, #739).
+        RecycleCut,
         RecycleReload,
         RecycleUp,
         RecycleDown,
-        RecycleConfirm
+        /// Home: the first item, as in the file list (#795).
+        RecycleFirst,
+        /// End: the last item.
+        RecycleLast,
+        /// Page Up: a page of rows up.
+        RecyclePageUp,
+        /// Page Down: a page of rows down.
+        RecyclePageDown,
+        RecycleConfirm,
+        RecycleMenu,
+        /// Enter or Space on the error message's Close: closes it.
+        RecycleToastPress,
+        /// Escape on the error message's Close: back to the items; the message stays.
+        RecycleToastLeave
     ]
 );
 
 const CONTEXT: &str = "RecycleBin";
+/// The key context of the error message while the keyboard is on its Close (#795).
+const TOAST_CONTEXT: &str = "RecycleToast";
 /// Hide the original location column below this window width
 fn from_column_from() -> gpui::Pixels {
     crate::theme::scaled_px(980.)
-}
-fn menu_w() -> gpui::Pixels {
-    crate::theme::scaled_px(220.)
 }
 
 pub(crate) fn bind_keys(cx: &mut App) {
@@ -62,10 +106,25 @@ pub(crate) fn bind_keys(cx: &mut App) {
         KeyBinding::new("escape", RecycleClose, Some(CONTEXT)),
         KeyBinding::new("ctrl-a", RecycleSelectAll, Some(CONTEXT)),
         KeyBinding::new("delete", RecyclePurge, Some(CONTEXT)),
+        // As in a folder (#844): Shift+Delete deletes permanently, which Delete already does
+        // here, with the same confirmation.
+        KeyBinding::new("shift-delete", RecyclePurge, Some(CONTEXT)),
+        KeyBinding::new("ctrl-x", RecycleCut, Some(CONTEXT)),
         KeyBinding::new("f5", RecycleReload, Some(CONTEXT)),
         KeyBinding::new("up", RecycleUp, Some(CONTEXT)),
         KeyBinding::new("down", RecycleDown, Some(CONTEXT)),
+        KeyBinding::new("home", RecycleFirst, Some(CONTEXT)),
+        KeyBinding::new("end", RecycleLast, Some(CONTEXT)),
+        KeyBinding::new("pageup", RecyclePageUp, Some(CONTEXT)),
+        KeyBinding::new("pagedown", RecyclePageDown, Some(CONTEXT)),
         KeyBinding::new("enter", RecycleConfirm, Some(CONTEXT)),
+        // The item's menu from the keyboard, as in the file list (#795).
+        KeyBinding::new("shift-f10", RecycleMenu, Some(CONTEXT)),
+        KeyBinding::new("menu", RecycleMenu, Some(CONTEXT)),
+        KeyBinding::new("shift-menu", RecycleMenu, Some(CONTEXT)),
+        KeyBinding::new("enter", RecycleToastPress, Some(TOAST_CONTEXT)),
+        KeyBinding::new("space", RecycleToastPress, Some(TOAST_CONTEXT)),
+        KeyBinding::new("escape", RecycleToastLeave, Some(TOAST_CONTEXT)),
     ]);
 }
 
@@ -77,6 +136,31 @@ pub(crate) enum RecycleEvent {
     OpenFolder(PathBuf),
     /// Restore or permanent delete finished (drive capacity changed)
     Changed,
+    /// A question asked without the page (`RecycleBin::only_asks`) is over: what to say, if
+    /// anything, or what went wrong.
+    Asked(Result<Option<SharedString>, SharedString>),
+}
+
+/// A row of the context menu.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum MenuPick {
+    Restore,
+    /// Cut, to paste them into a folder (#739)
+    Cut,
+    /// Open the original location (one item selected)
+    Origin,
+    Purge,
+}
+
+/// Where a key moves the cursor in the list.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Step {
+    Prev,
+    Next,
+    PageUp,
+    PageDown,
+    First,
+    Last,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -131,13 +215,50 @@ impl Ask {
     }
 }
 
+/// The keys of the Recycle Bin's confirmation: the folder's confirmation's own (#844).
+struct AskKeys {
+    keys: ConfirmKeys,
+    /// Whether the open confirmation has taken the keyboard yet.
+    taken: bool,
+}
+
+impl MenuPick {
+    /// The `access.*` name of the row's access key: Delete permanently has the key a folder's
+    /// Delete has (#844).
+    const fn access_name(self) -> &'static str {
+        match self {
+            Self::Restore => "restore",
+            Self::Cut => "recycle_cut",
+            Self::Origin => "open_from",
+            Self::Purge => "purge",
+        }
+    }
+}
+
+/// The error message's Close for the keyboard, and whether a restore or delete just failed, so
+/// the message takes the keyboard from the items when next drawn, as File Explorer's error dialog
+/// would (#795).
+struct FailureKeys {
+    close: FocusHandle,
+    take: bool,
+}
+
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "independent flags of the page: listing state, a pending row press, the menu's keys"
+)]
 pub(crate) struct RecycleBin {
     shell: Arc<dyn Shell>,
     focus: FocusHandle,
-    owner: Option<isize>,
+    owner: Option<WindowRef>,
     items: Vec<RecycledItem>,
-    /// First load done (don't say "empty" before that)
+    /// A listing has finished (don't say "empty" before that)
     loaded: bool,
+    /// `items` is a whole listing, not the first part of one still coming in or cut short.
+    complete: bool,
+    /// The listing running now, if any.
+    listing: Option<Listing>,
+    /// Why the bin couldn't be listed, shown in place of the list while it has no items.
     error: Option<SharedString>,
     selected: BTreeSet<usize>,
     /// Last clicked row: anchor for Shift ranges and arrow keys
@@ -145,18 +266,91 @@ pub(crate) struct RecycleBin {
     sort: (Column, bool),
     scroll: UniformListScrollHandle,
     scrollbar_drag: ScrollbarDrag,
+    /// A selection rectangle being dragged from the list's empty space (#812).
+    marquee: Option<Marquee>,
+    /// Where the list was drawn last, for the rectangle.
+    list_bounds: Rc<Cell<Bounds<Pixels>>>,
+    /// A row took the left press that is going to the list next: it starts no rectangle.
+    row_pressed: bool,
+    /// A column divider being dragged: the column, where the pointer pressed and the column's
+    /// width then.
+    col_drag: Option<(crate::prefs::Col, Pixels, Pixels)>,
     ask: Option<Ask>,
+    /// Empty or Restore all asked for from outside the page (the sidebar's row menu, #679) before
+    /// the whole bin was listed: asked once it is, as the page's own buttons do.
+    queued_ask: Option<Job>,
+    /// Not a page, only its question, over whatever the window shows (the sidebar's row menu,
+    /// #1057): nothing else is drawn, and it goes once that is over ([`RecycleEvent::Asked`]).
+    only_asks: bool,
+    /// The tab the page is in: what a drag out of the page names as its source, so drops of the
+    /// items are heard like any other file drag (#739).
+    runner: Option<WeakEntity<Explorer>>,
+    /// The confirmation's keys: it takes the keyboard when it opens, on its OK button, keeps Tab
+    /// inside and gives the keyboard back to the list once it closes (#795).
+    ask_keys: AskKeys,
+    /// A cancelled confirmation fading out.
+    ask_closing: Option<crate::motion::Leaving<Ask>>,
     /// The open context menu: where it was opened, and the window it is drawn in (`popup.rs`).
     menu: Option<(Point<Pixels>, crate::popup::Single)>,
+    /// The menu's keys: its element in this window takes the keyboard while the menu is open,
+    /// so the arrows, Enter and Esc work in it and a screen reader is in it (#795). The menu's
+    /// own window never takes the focus (`popup.rs`).
+    menu_focus: FocusHandle,
+    /// Whether the open menu has taken the keyboard yet.
+    menu_keys: bool,
+    /// The menu row the arrow keys are on.
+    menu_row: Option<usize>,
+    /// Whether the menu's access keys are underlined, by the Windows rule (#844).
+    menu_cues: Cues,
+    /// Where the cursor's row was last drawn, for the menu opened from the keyboard.
+    cursor_at: Rc<Cell<Option<Bounds<Pixels>>>>,
     notice: Option<SharedString>,
-    /// Why the last restore or permanent delete failed (some items or all), until closed
+    /// Why the last restore or permanent delete failed (some items or all), or why a listing
+    /// stopped partway, until closed
     failure: Option<SharedString>,
-    /// Listing request counter; older results are dropped
+    /// The keyboard's way to the error message (#795).
+    failure_keys: FailureKeys,
+    /// Items a permanent delete was refused for lack of permission, asking to go on as
+    /// administrator (#1218).
+    admin: Option<admin::AdminAsk>,
+    /// Listing request counter; what an older listing still sends is dropped
     serial: u32,
+    /// The search box in the page's title row, and the filter it drives (#559).
+    search: Entity<SearchBox>,
+    filter: ItemFilter,
+    /// The rows the filter shows: indexes into `items`, ascending. `None` shows every item.
+    shown: Option<Arc<[usize]>>,
+    /// Changes with `items` (a new listing or order), so the filter matches the new list.
+    revision: u64,
     /// Redraws the progress toast as the operation center polls the job, and follows a restore or
-    /// permanent delete starting and ending (also one started by an earlier page)
-    _subscriptions: [Subscription; 2],
+    /// permanent delete starting and ending (also one started by an earlier page); the search box.
+    /// Also: lists the bin again when a paste took items out of it.
+    _subscriptions: [Subscription; 4],
+    /// Redraws when the Modified and Size columns' widths, the dates or the size units change,
+    /// and when a thumbnail has loaded.
+    _redraw: Vec<Subscription>,
+    /// The shared cache the rows' thumbnails and icons come from, when there is one.
+    media: Option<Entity<crate::media::MediaStore>>,
+    /// The window's display scale, as the last frame saw it (what icons are asked at).
+    scale: f32,
 }
+
+/// A selection rectangle dragged over the list, like the file list's (`explorer/marquee.rs`): Ctrl
+/// adds to the selection, dragging past an edge scrolls. Kept apart from it, which is built on the
+/// file list's own state.
+struct Marquee {
+    /// Where it started, in the list's content (window position minus the scroll)
+    start: Point<Pixels>,
+    /// The pointer now, in window coordinates
+    current: Point<Pixels>,
+    /// The selection before the drag (kept with Ctrl)
+    base: BTreeSet<usize>,
+    /// Past the drag threshold: only then is it drawn and the selection changes
+    dragging: bool,
+}
+
+/// Scroll per move of a rectangle dragged past an edge, as a fraction of the overshoot.
+const EDGE_SCROLL: f32 = 0.5;
 
 /// The restore or permanent delete running now, with its progress. Kept by the operation rather
 /// than the page, so closing and reopening the page while the bin empties can't start emptying the
@@ -166,7 +360,128 @@ struct Running(Option<(Job, Arc<OpProgress>)>);
 
 impl gpui::Global for Running {}
 
+/// The items cut on the page (#739), for as long as the clipboard is the one they were cut to
+/// (`seq`). The clipboard holds only their names, as text, so another program has nothing to
+/// paste wrongly (the `$R` files it could take have other names); a folder of Arke that pastes
+/// while the clipboard is still this one moves them out of the bin into it
+/// (`Explorer::paste_files`).
+#[derive(Clone)]
+pub(crate) struct BinCut {
+    /// The clipboard's sequence number after they were cut.
+    pub(crate) seq: u32,
+    pub(crate) items: Arc<Vec<RecycledItem>>,
+}
+
+impl gpui::Global for BinCut {}
+
+/// Something other than the page took items out of the bin (a paste into a folder): the page
+/// lists the bin again.
+struct BinChanged;
+
+impl gpui::Global for BinChanged {}
+
+/// Tells the page the bin changed without it ([`BinChanged`]).
+pub(crate) fn bin_changed(cx: &mut App) {
+    cx.set_global(BinChanged);
+}
+
+/// What kind of item an entry of the bin is, for its icon and drag card.
+pub(crate) fn kind_of(item: &RecycledItem) -> FileKind {
+    if item.is_dir {
+        return FileKind::Folder;
+    }
+    let ext = item
+        .name
+        .rsplit_once('.')
+        .map_or("", |(_, ext)| ext)
+        .to_lowercase();
+    kind_for_extension(&ext)
+}
+
+/// A listing of the bin running in the background.
+struct Listing {
+    serial: u32,
+    /// Tells the listing thread to stop reading (a newer listing replaced it, or the page closed).
+    stop: Arc<AtomicBool>,
+    /// `None`: the items go into the list as they come, since it showed none. Otherwise they are
+    /// gathered here and replace the list once all are in, so a reload never shows half a list.
+    pending: Option<Vec<RecycledItem>>,
+}
+
+/// What the listing thread sends the page.
+enum Listed {
+    Items(Vec<RecycledItem>),
+    /// The listing ended: whole, or with why not.
+    Done(Result<(), String>),
+}
+
+/// The batches a listing sends the page are at least this far apart (but the first), so a big
+/// bin is sorted into the list a few times a second rather than for every few items read.
+const BATCH_EVERY: Duration = Duration::from_millis(150);
+
+/// Gathers what the listing thread reads into the batches it sends: the first at once, then at
+/// most one per [`BATCH_EVERY`], and what is left at the end.
+#[derive(Default)]
+struct Batcher {
+    held: Vec<RecycledItem>,
+    /// When the last batch went.
+    sent: Option<Instant>,
+}
+
+impl Batcher {
+    /// Adds what was just read; returns the batch to send now, if one is due.
+    fn add(&mut self, items: Vec<RecycledItem>, now: Instant) -> Option<Vec<RecycledItem>> {
+        self.held.extend(items);
+        let due = self
+            .sent
+            .is_none_or(|at| now.saturating_duration_since(at) >= BATCH_EVERY);
+        if !due || self.held.is_empty() {
+            return None;
+        }
+        self.sent = Some(now);
+        Some(std::mem::take(&mut self.held))
+    }
+
+    /// What is left to send once the listing ended.
+    fn rest(self) -> Option<Vec<RecycledItem>> {
+        (!self.held.is_empty()).then_some(self.held)
+    }
+}
+
+/// What the listing sent since the page last looked: the items, and its end if that came too. A
+/// listing thread that went away without saying how it ended (it died) ended with an empty
+/// error.
+fn gather(
+    first: Result<Listed, flume::RecvError>,
+    rx: &flume::Receiver<Listed>,
+) -> (Vec<RecycledItem>, Option<Result<(), String>>) {
+    let mut items = Vec::new();
+    let mut next = first.ok();
+    loop {
+        match next {
+            Some(Listed::Items(more)) if items.is_empty() => items = more,
+            Some(Listed::Items(more)) => items.extend(more),
+            Some(Listed::Done(result)) => return (items, Some(result)),
+            None => return (items, Some(Err(String::new()))),
+        }
+        next = match rx.try_recv() {
+            Ok(listed) => Some(listed),
+            Err(flume::TryRecvError::Empty) => return (items, None),
+            Err(flume::TryRecvError::Disconnected) => None,
+        };
+    }
+}
+
 impl EventEmitter<RecycleEvent> for RecycleBin {}
+
+impl Drop for RecycleBin {
+    /// A listing still running stops reading once the page is gone.
+    fn drop(&mut self) {
+        if let Some(listing) = &self.listing {
+            listing.stop.store(true, Ordering::Relaxed);
+        }
+    }
+}
 
 impl Focusable for RecycleBin {
     fn focus_handle(&self, _: &App) -> FocusHandle {
@@ -185,17 +500,32 @@ impl RecycleBin {
         });
         let running = cx.observe_global::<Running>(|this: &mut Self, cx| {
             // Finished: show what is left.
-            if Self::busy(cx).is_none() {
+            if Self::busy(cx).is_none() && !this.only_asks {
                 this.reload(cx);
             }
             cx.notify();
         });
+        let changed = cx.observe_global::<BinChanged>(|this: &mut Self, cx| {
+            if !this.only_asks {
+                this.refresh(cx);
+            }
+        });
+        let media = crate::media::MediaStore::existing(cx);
+        let mut redraw = crate::redraw::follow(crate::redraw::Stores::PREFS, cx);
+        if let Some(media) = &media {
+            redraw.push(cx.observe(media, |_, _, cx| cx.notify()));
+        }
+        let page = cx.weak_entity();
+        let search = cx.new(|cx| SearchBox::new(page, window, cx));
+        let searched = cx.subscribe_in(&search, window, ItemFilter::on_box_event::<Self>);
         let mut this = Self {
             shell,
             focus,
             owner: Explorer::owner_from(window),
             items: Vec::new(),
             loaded: false,
+            complete: false,
+            listing: None,
             error: None,
             selected: BTreeSet::new(),
             cursor: None,
@@ -203,12 +533,41 @@ impl RecycleBin {
             sort: (Column::Deleted, false),
             scroll: UniformListScrollHandle::new(),
             scrollbar_drag: ScrollbarDrag::default(),
+            marquee: None,
+            list_bounds: Rc::default(),
+            row_pressed: false,
+            col_drag: None,
             ask: None,
+            queued_ask: None,
+            only_asks: false,
+            runner: None,
+            ask_keys: AskKeys {
+                keys: ConfirmKeys::new(cx),
+                taken: false,
+            },
+            ask_closing: None,
             menu: None,
+            menu_focus: cx.focus_handle(),
+            menu_keys: false,
+            menu_row: None,
+            menu_cues: Cues::default(),
+            cursor_at: Rc::default(),
             notice: None,
             failure: None,
+            failure_keys: FailureKeys {
+                close: cx.focus_handle(),
+                take: false,
+            },
+            admin: None,
             serial: 0,
-            _subscriptions: [ops, running],
+            search,
+            filter: ItemFilter::default(),
+            shown: None,
+            revision: 0,
+            _subscriptions: [ops, running, searched, changed],
+            _redraw: redraw,
+            media,
+            scale: 1.,
         };
         this.reload(cx);
         this
@@ -227,41 +586,153 @@ impl RecycleBin {
         }
     }
 
-    /// Reload the listing in the background. Selection is kept by item.
+    /// Lists the bin again unless a listing is running already (window activation: another
+    /// program may have changed the bin). The running one is recent enough; starting over on every
+    /// activation kept a big bin from ever being shown (#660).
+    pub(crate) fn refresh(&mut self, cx: &mut Context<Self>) {
+        if self.listing.is_none() {
+            self.reload(cx);
+        }
+    }
+
+    /// Lists the bin in the background, in place of a listing still running (F5, after a restore
+    /// or permanent delete). The items come a batch at a time: into the list at once while it
+    /// shows none, otherwise gathered and swapped in whole. Selection is kept by item.
     pub(crate) fn reload(&mut self, cx: &mut Context<Self>) {
+        if let Some(old) = self.listing.take() {
+            old.stop.store(true, Ordering::Relaxed);
+        }
         self.serial = self.serial.wrapping_add(1);
         let serial = self.serial;
+        let stop = Arc::new(AtomicBool::new(false));
+        let into_view = self.items.is_empty();
+        if into_view {
+            self.complete = false;
+        }
+        self.listing = Some(Listing {
+            serial,
+            stop: Arc::clone(&stop),
+            pending: (!into_view).then(Vec::new),
+        });
         let shell = Arc::clone(&self.shell);
-        let (tx, rx) = flume::bounded(1);
+        let (tx, rx) = flume::unbounded();
         spawn_thread("recycle-list", move || {
-            let _ = tx.send(shell.recycle_bin());
+            let mut batcher = Batcher::default();
+            let result = shell.recycle_bin(&mut |items| {
+                if stop.load(Ordering::Relaxed) {
+                    return false;
+                }
+                match batcher.add(items, Instant::now()) {
+                    // A page that is gone stops the reading.
+                    Some(batch) => tx.send(Listed::Items(batch)).is_ok(),
+                    None => true,
+                }
+            });
+            if let Some(rest) = batcher.rest() {
+                let _ = tx.send(Listed::Items(rest));
+            }
+            let _ = tx.send(Listed::Done(result.map_err(|e| e.to_string())));
         });
         cx.spawn(async move |this, cx| {
-            // Shown in the page as is; no reply (thread gone) is an error without text.
-            let result = match rx.recv_async().await {
-                Ok(result) => result.map_err(|e| e.to_string()),
-                Err(_) => Err(String::new()),
-            };
-            let _ = this.update(cx, |this, cx| {
-                if this.serial != serial {
-                    return;
+            loop {
+                let first = rx.recv_async().await;
+                let (items, done) = gather(first, &rx);
+                let more = this
+                    .update(cx, |this, cx| this.listed(serial, items, done, cx))
+                    .unwrap_or(false);
+                if !more {
+                    break;
                 }
-                this.loaded = true;
-                match result {
-                    Ok(items) => {
-                        this.error = None;
-                        this.replace_items(items);
-                    }
-                    Err(why) => this.error = Some(why.into()),
-                }
-                cx.notify();
-            });
+            }
         })
         .detach();
     }
 
-    /// Swap in new items sorted by the current order, keeping selections that still exist.
-    fn replace_items(&mut self, items: Vec<RecycledItem>) {
+    /// Takes what listing `serial` sent: `items`, and how it ended if it did. Returns whether
+    /// more is to come.
+    fn listed(
+        &mut self,
+        serial: u32,
+        items: Vec<RecycledItem>,
+        done: Option<Result<(), String>>,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let Some(listing) = self.listing.as_mut().filter(|l| l.serial == serial) else {
+            // Replaced by a newer listing: what this one sends is dropped.
+            return false;
+        };
+        let into_view = match &mut listing.pending {
+            Some(pending) => {
+                pending.extend(items);
+                None
+            }
+            None => Some(items),
+        };
+        if let Some(items) = into_view.filter(|items| !items.is_empty()) {
+            // Items to show: an earlier listing's error no longer stands in for them.
+            self.error = None;
+            self.relist(|all| all.extend(items), cx);
+        }
+        let Some(result) = done else {
+            cx.notify();
+            return true;
+        };
+        let pending = self.listing.take().and_then(|listing| listing.pending);
+        self.loaded = true;
+        match result {
+            Ok(()) => {
+                self.error = None;
+                if let Some(items) = pending {
+                    self.relist(|all| *all = items, cx);
+                }
+                self.complete = true;
+                // Empty or Restore all asked for from the sidebar while the bin was listing.
+                if let Some(job) = self.queued_ask.take() {
+                    self.ask_all(job, cx);
+                }
+            }
+            Err(why) => {
+                self.queued_ask = None;
+                // No reply (the thread died) is an error without text.
+                let why: SharedString = if why.is_empty() {
+                    t!("ops.crashed").into_owned().into()
+                } else {
+                    why.into()
+                };
+                // What was listed stays, with the error in a toast; with nothing to show, the
+                // error shows in its place.
+                if self.only_asks {
+                    cx.emit(RecycleEvent::Asked(Err(why)));
+                } else if self.items.is_empty() {
+                    self.error = Some(why);
+                } else {
+                    self.failure = Some(why);
+                }
+            }
+        }
+        cx.notify();
+        false
+    }
+
+    /// The page shows "Loading": the first listing hasn't ended, and has shown nothing yet. A
+    /// listing after that (window activation) keeps "empty" or the error up until it has more to
+    /// show, rather than flashing "Loading".
+    fn shows_loading(&self) -> bool {
+        self.items.is_empty() && self.error.is_none() && !self.loaded
+    }
+
+    /// Restore all and Empty are offered: nothing else runs, and the list is the whole bin (they
+    /// act on all of it, as their confirmations say).
+    fn whole_bin_offered(&self, cx: &App) -> bool {
+        Self::busy(cx).is_none() && self.complete && !self.items.is_empty()
+    }
+
+    /// Changes the items with `change`, then sorts them by the current order, keeping selections
+    /// that still exist. While filtered, the rows shown follow their items into the new list until
+    /// the filter has matched it (at once for a short list), so a row never stands for another
+    /// item. A batch added to a sorted list costs about one pass over it (the sort finds the
+    /// sorted part as a run).
+    fn relist(&mut self, change: impl FnOnce(&mut Vec<RecycledItem>), cx: &mut Context<Self>) {
         let chosen: BTreeSet<String> = self
             .selected
             .iter()
@@ -270,8 +741,14 @@ impl RecycleBin {
         let cursor = self
             .cursor
             .and_then(|ix| self.items.get(ix).map(|item| item.now.clone()));
-        self.items = items;
+        let shown: Option<std::collections::HashSet<String>> = self.shown.as_ref().map(|rows| {
+            rows.iter()
+                .filter_map(|&ix| self.items.get(ix).map(|item| item.now.clone()))
+                .collect()
+        });
+        change(&mut self.items);
         self.sort_items();
+        self.revision = self.revision.wrapping_add(1);
         self.selected = self
             .items
             .iter()
@@ -280,6 +757,46 @@ impl RecycleBin {
             .map(|(ix, _)| ix)
             .collect();
         self.cursor = cursor.and_then(|now| self.items.iter().position(|item| item.now == now));
+        self.shown = shown.map(|shown| {
+            self.items
+                .iter()
+                .enumerate()
+                .filter(|(_, item)| shown.contains(&item.now))
+                .map(|(ix, _)| ix)
+                .collect()
+        });
+        if self.filter.is_active() {
+            ItemFilter::refilter(self, cx);
+        }
+    }
+
+    /// Rows in the list: every item, or the ones the filter shows.
+    fn row_count(&self) -> usize {
+        match &self.shown {
+            Some(rows) => rows.len(),
+            None => self.items.len(),
+        }
+    }
+
+    /// The item shown at `row`.
+    fn item_at(&self, row: usize) -> Option<usize> {
+        match &self.shown {
+            Some(rows) => rows.get(row).copied(),
+            None => (row < self.items.len()).then_some(row),
+        }
+    }
+
+    /// The row item `ix` is shown at (`None`: filtered out).
+    fn row_of(&self, ix: usize) -> Option<usize> {
+        match &self.shown {
+            Some(rows) => rows.binary_search(&ix).ok(),
+            None => (ix < self.items.len()).then_some(ix),
+        }
+    }
+
+    /// The items shown, in order.
+    fn shown_items(&self) -> impl Iterator<Item = usize> + '_ {
+        (0..self.row_count()).filter_map(|row| self.item_at(row))
     }
 
     fn sort_items(&mut self) {
@@ -306,20 +823,22 @@ impl RecycleBin {
         };
         self.sort = (column, ascending);
         // Keep the same items selected after re-sorting.
-        let items = self.items.clone();
-        self.replace_items(items);
+        self.relist(|_| {}, cx);
         cx.notify();
     }
 
     fn click_row(&mut self, ix: usize, event: &ClickEvent, cx: &mut Context<Self>) {
         let m = event.modifiers();
         if m.shift {
-            let from = self.cursor.unwrap_or(ix);
-            let (lo, hi) = (from.min(ix), from.max(ix));
+            // Over the rows shown: items filtered out between the two stay out.
+            let to = self.row_of(ix).unwrap_or(0);
+            let from = self.cursor.and_then(|c| self.row_of(c)).unwrap_or(to);
+            let (lo, hi) = (from.min(to), from.max(to));
             if !m.control {
                 self.selected.clear();
             }
-            self.selected.extend(lo..=hi);
+            let range: Vec<usize> = (lo..=hi).filter_map(|row| self.item_at(row)).collect();
+            self.selected.extend(range);
         } else if m.control {
             if !self.selected.remove(&ix) {
                 self.selected.insert(ix);
@@ -343,8 +862,224 @@ impl RecycleBin {
             self.cursor = Some(ix);
         }
         self.menu = Some((position, crate::popup::Single::new()));
+        self.menu_row = None;
+        // Opened with the mouse: underlined once a key is pressed in it, or always when Windows
+        // is set so.
+        self.menu_cues = Cues::opened(false, crate::platform::sys::keyboard_cues_always());
         self.notice = None;
         cx.notify();
+    }
+
+    /// Shift+F10 or the menu key: the menu of the item the cursor is on (it alone, unless it is
+    /// selected with others), next to its row, as a right-click on it opens it (#795).
+    fn menu_from_keys(&mut self, cx: &mut Context<Self>) {
+        if self.ask.is_some() {
+            return;
+        }
+        let Some(ix) = self
+            .cursor
+            .or_else(|| self.selected.first().copied())
+            .filter(|&ix| self.row_of(ix).is_some())
+        else {
+            return;
+        };
+        let at = self
+            .cursor_at
+            .get()
+            .filter(|_| self.cursor == Some(ix))
+            .map_or_else(
+                || point(px(48.), px(96.)),
+                |row| point(row.left() + px(24.), row.bottom()),
+            );
+        self.open_menu(ix, at, cx);
+        // Opened from the keyboard: the access keys are underlined from the start.
+        self.menu_cues = Cues::opened(true, self.menu_cues.shown());
+    }
+
+    /// The menu's rows, top to bottom (`menu_panel` draws them).
+    fn menu_picks(&self) -> Vec<(MenuPick, SharedString)> {
+        let mut picks = vec![(MenuPick::Restore, t!("recycle.restore").into_owned().into())];
+        if self.selected.len() == 1 {
+            picks.push((
+                MenuPick::Origin,
+                t!("recycle.open_from").into_owned().into(),
+            ));
+        }
+        picks.push((MenuPick::Cut, t!("menu.cut").into_owned().into()));
+        picks.push((MenuPick::Purge, t!("recycle.purge").into_owned().into()));
+        picks
+    }
+
+    /// The menu's rows with their access keys, one key to a row, as in a folder's menu (#844).
+    fn menu_rows(&self) -> Vec<(MenuPick, SharedString, Option<Access>)> {
+        let picks = self.menu_picks();
+        let named: Vec<(Option<&'static str>, &str)> = picks
+            .iter()
+            .map(|(pick, label)| (Some(pick.access_name()), &**label))
+            .collect();
+        let keys = assign_access(&named);
+        picks
+            .into_iter()
+            .zip(keys)
+            .map(|((pick, label), access)| (pick, label, access))
+            .collect()
+    }
+
+    /// A letter or digit in the menu runs the row with that access key, as in a folder's menu
+    /// (#844); Shift with it too (Shift+D deletes permanently, as D does here). Any key shows the
+    /// underlines. Ctrl and Alt make it a shortcut of something else.
+    fn menu_key(&mut self, event: &KeyDownEvent, cx: &mut Context<Self>) {
+        let mods = event.keystroke.modifiers;
+        if self.menu.is_none() || mods.control || mods.alt || mods.platform || mods.function {
+            return;
+        }
+        self.menu_cues.pressed();
+        cx.notify();
+        let mut chars = event
+            .keystroke
+            .key_char
+            .as_deref()
+            .unwrap_or_default()
+            .chars();
+        let (Some(typed), None) = (chars.next(), chars.next()) else {
+            return;
+        };
+        if !typed.is_alphanumeric() {
+            return;
+        }
+        cx.stop_propagation();
+        let hit = self
+            .menu_rows()
+            .into_iter()
+            .find(|(_, _, access)| access.is_some_and(|a| a.matches(typed)));
+        if let Some((pick, ..)) = hit {
+            self.run_pick(pick, cx);
+        }
+    }
+
+    fn run_pick(&mut self, pick: MenuPick, cx: &mut Context<Self>) {
+        match pick {
+            MenuPick::Restore => self.restore_chosen(cx),
+            MenuPick::Cut => self.cut_chosen(cx),
+            MenuPick::Origin => self.open_origin(cx),
+            MenuPick::Purge => self.ask_purge_chosen(cx),
+        }
+    }
+
+    /// The open menu takes the keyboard the first time it is drawn, and gives it back to the list
+    /// once it closes (unless what it ran put it elsewhere).
+    /// The open confirmation takes the keyboard the first time it is drawn; once it closes the
+    /// list has it again, unless what ran put it somewhere else.
+    fn sync_ask_keys(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let keys = &mut self.ask_keys;
+        if self.ask.is_some() {
+            if !keys.taken {
+                keys.taken = true;
+                window.focus(&keys.keys.ok, cx);
+            }
+        } else if std::mem::take(&mut keys.taken)
+            && (keys.keys.scope.contains_focused(window, cx) || window.focused(cx).is_none())
+        {
+            window.focus(&self.focus, cx);
+        }
+    }
+
+    fn sync_menu_keys(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.menu.is_some() {
+            if !self.menu_keys {
+                self.menu_keys = true;
+                window.focus(&self.menu_focus, cx);
+            }
+        } else if std::mem::take(&mut self.menu_keys) {
+            self.menu_row = None;
+            if self.menu_focus.is_focused(window) {
+                window.focus(&self.focus, cx);
+            }
+        }
+    }
+
+    /// Up and Down in the menu: the row before or after, round the ends.
+    fn menu_step(&mut self, forward: bool, cx: &mut Context<Self>) {
+        let count = self.menu_picks().len();
+        self.menu_row = Some(match (self.menu_row, forward) {
+            (None, true) => 0,
+            (None, false) => count - 1,
+            (Some(row), true) => (row + 1) % count,
+            (Some(row), false) => (row + count - 1) % count,
+        });
+        cx.notify();
+    }
+
+    /// Enter in the menu: the highlighted row, as its click.
+    fn menu_confirm(&mut self, cx: &mut Context<Self>) {
+        let pick = self
+            .menu_row
+            .and_then(|row| self.menu_picks().get(row).map(|(pick, _)| *pick));
+        if let Some(pick) = pick {
+            self.run_pick(pick, cx);
+        }
+        cx.notify();
+    }
+
+    /// While the menu is open, what has its keys in this window: the rows as a screen reader is
+    /// told them, the highlighted one read as focused.
+    fn render_menu_keys(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        self.menu.as_ref()?;
+        let active = crate::a11y::active();
+        let told: Vec<AnyElement> = if active {
+            self.menu_rows()
+                .into_iter()
+                .enumerate()
+                .map(|(row, (_, label, access))| {
+                    div()
+                        .id(("recycle-menu-a11y", row))
+                        .a11y_menu_item(label, true, false, self.menu_row == Some(row))
+                        .when_some(access, |d, access| {
+                            gpui::StatefulInteractiveElement::aria_access_key(
+                                d,
+                                access_key_text(access),
+                            )
+                        })
+                        .into_any_element()
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
+        Some(
+            div()
+                .id("recycle-menu-keys")
+                .role(gpui::Role::Menu)
+                .when(active, |d| d.aria_label(t!("a11y.context_menu").into_owned()))
+                .children(told)
+                .absolute()
+                .size_0()
+                // The same keys as the file list's menu (`explorer/menu.rs`).
+                .key_context("ContextMenu")
+                .track_focus(&self.menu_focus)
+                .on_action(cx.listener(|this, _: &MenuUp, _, cx| this.menu_step(false, cx)))
+                .on_action(cx.listener(|this, _: &MenuDown, _, cx| this.menu_step(true, cx)))
+                .on_action(cx.listener(|this, _: &MenuHome, _, cx| {
+                    this.menu_row = Some(0);
+                    cx.notify();
+                }))
+                .on_action(cx.listener(|this, _: &MenuEnd, _, cx| {
+                    this.menu_row = Some(this.menu_picks().len() - 1);
+                    cx.notify();
+                }))
+                // No submenus: Left and Right do nothing.
+                .on_action(|_: &MenuLeft, _, _| {})
+                .on_action(|_: &MenuRight, _, _| {})
+                .on_action(cx.listener(|this, _: &MenuConfirm, _, cx| this.menu_confirm(cx)))
+                .on_action(cx.listener(|this, _: &MenuDismiss, _, cx| {
+                    this.menu = None;
+                    cx.notify();
+                }))
+                .on_key_down(cx.listener(|this, event: &KeyDownEvent, _, cx| {
+                    this.menu_key(event, cx);
+                }))
+                .into_any_element(),
+        )
     }
 
     fn chosen(&self) -> Vec<RecycledItem> {
@@ -354,34 +1089,191 @@ impl RecycleBin {
             .collect()
     }
 
-    fn move_cursor(&mut self, down: bool, cx: &mut Context<Self>) {
-        if self.items.is_empty() || self.ask.is_some() {
+    /// How many rows the list shows at once: what Page Up and Page Down move by.
+    fn page_rows(&self) -> usize {
+        let height = self.scroll.0.borrow().base_handle.bounds().size.height;
+        ((height / theme::h_row()).floor() as usize).max(1)
+    }
+
+    /// Moves the cursor (and the selection, as in the file list) by `step`.
+    fn move_cursor(&mut self, step: Step, cx: &mut Context<Self>) {
+        let rows = self.row_count();
+        if rows == 0 || self.ask.is_some() {
             return;
         }
-        let last = self.items.len() - 1;
-        let next = match (self.cursor, down) {
-            (None, _) => 0,
-            (Some(ix), true) => (ix + 1).min(last),
-            (Some(ix), false) => ix.saturating_sub(1),
+        let last = rows - 1;
+        let page = self.page_rows();
+        let next = match (self.cursor.and_then(|ix| self.row_of(ix)), step) {
+            (_, Step::Last) => last,
+            // No cursor yet: the first item, as the file list starts.
+            (_, Step::First) | (None, _) => 0,
+            (Some(row), Step::Next) => (row + 1).min(last),
+            (Some(row), Step::Prev) => row.saturating_sub(1),
+            (Some(row), Step::PageDown) => (row + page).min(last),
+            (Some(row), Step::PageUp) => row.saturating_sub(page),
         };
-        self.cursor = Some(next);
-        self.selected = BTreeSet::from([next]);
+        let Some(ix) = self.item_at(next) else {
+            return;
+        };
+        self.cursor = Some(ix);
+        self.selected = BTreeSet::from([ix]);
         self.scroll.scroll_to_item(next, ScrollStrategy::Top);
         cx.notify();
     }
 
-    fn select_all(&mut self, cx: &mut Context<Self>) {
-        self.selected = (0..self.items.len()).collect();
+    /// A left press on the list: a row took it (and handles it as a click), or it is empty space,
+    /// which clears the selection (unless Ctrl) and starts a rectangle.
+    fn list_pressed(&mut self, event: &MouseDownEvent, cx: &mut Context<Self>) {
+        if std::mem::take(&mut self.row_pressed) || self.ask.is_some() || self.menu.is_some() {
+            return;
+        }
+        if !event.modifiers.control {
+            self.selected.clear();
+            self.cursor = None;
+        }
+        let offset = self.scroll.0.borrow().base_handle.offset();
+        self.marquee = Some(Marquee {
+            start: event.position - offset,
+            current: event.position,
+            base: self.selected.clone(),
+            dragging: false,
+        });
+        self.notice = None;
         cx.notify();
     }
 
-    /// Esc unwinds one level at a time (dialog -> menu -> selection -> leave the page).
+    fn marquee_moved(&mut self, position: Point<Pixels>, cx: &mut Context<Self>) {
+        let handle = self.scroll.0.borrow().base_handle.clone();
+        let offset = handle.offset();
+        let view = self.list_bounds.get();
+        let Some(marquee) = self.marquee.as_mut() else {
+            return;
+        };
+        marquee.current = position;
+        let moved = (position - (marquee.start + offset)).map(|v| v.abs());
+        let threshold = cx.drag_threshold();
+        if !marquee.dragging && moved.x < threshold.width && moved.y < threshold.height {
+            return;
+        }
+        marquee.dragging = true;
+        // Dragged past the list's top or bottom: scroll that way.
+        let over = if position.y > view.bottom() {
+            position.y - view.bottom()
+        } else if position.y < view.top() {
+            position.y - view.top()
+        } else {
+            px(0.)
+        };
+        if over != px(0.) {
+            let max = handle.max_offset().y;
+            let y = (offset.y - over * EDGE_SCROLL).min(px(0.)).max(-max);
+            handle.set_offset(point(offset.x, y));
+        }
+        self.apply_marquee();
+        cx.notify();
+    }
+
+    /// The selection: what it was before the drag (with Ctrl) and the rows the rectangle reaches.
+    fn apply_marquee(&mut self) {
+        let Some(marquee) = &self.marquee else {
+            return;
+        };
+        let offset = self.scroll.0.borrow().base_handle.offset();
+        let origin = self.list_bounds.get().origin;
+        // Window positions to the list's content: rows start under its top padding.
+        let a = marquee.start - origin;
+        let b = marquee.current - origin - offset;
+        let (top, bottom) = (a.y.min(b.y) - theme::s_4(), a.y.max(b.y) - theme::s_4());
+        let height = theme::h_row();
+        let mut selected = marquee.base.clone();
+        let mut last = None;
+        if bottom >= px(0.) {
+            let first = (top / height).floor().max(0.) as usize;
+            let end = ((bottom / height).floor() as usize).min(self.row_count().saturating_sub(1));
+            for ix in (first..=end).filter_map(|row| self.item_at(row)) {
+                selected.insert(ix);
+                last = Some(ix);
+            }
+        }
+        self.selected = selected;
+        if last.is_some() {
+            self.cursor = last;
+        }
+    }
+
+    fn marquee_released(&mut self, cx: &mut Context<Self>) {
+        if self.marquee.take().is_some() {
+            cx.notify();
+        }
+    }
+
+    /// Measures the list, listens for the rectangle's moves and release anywhere in the window,
+    /// and draws it.
+    fn render_marquee(&self, cx: &mut Context<Self>) -> Vec<AnyElement> {
+        let bounds = Rc::clone(&self.list_bounds);
+        let active = self.marquee.is_some();
+        let this = cx.entity();
+        let capture = canvas(
+            move |b, _, _| bounds.set(b),
+            move |_, (), window, _| {
+                if !active {
+                    return;
+                }
+                let target = this.clone();
+                window.on_mouse_event(move |e: &MouseMoveEvent, phase, _, cx| {
+                    if phase == DispatchPhase::Bubble {
+                        target.update(cx, |this, cx| {
+                            if e.pressed_button == Some(MouseButton::Left) {
+                                this.marquee_moved(e.position, cx);
+                            } else {
+                                this.marquee_released(cx);
+                            }
+                        });
+                    }
+                });
+                let target = this;
+                window.on_mouse_event(move |_: &MouseUpEvent, phase, _, cx| {
+                    if phase == DispatchPhase::Bubble {
+                        target.update(cx, Self::marquee_released);
+                    }
+                });
+            },
+        )
+        .absolute()
+        .size_full()
+        .into_any_element();
+        let mut out = vec![capture];
+        if let Some(marquee) = self.marquee.as_ref().filter(|m| m.dragging) {
+            let origin = self.list_bounds.get().origin;
+            let offset = self.scroll.0.borrow().base_handle.offset();
+            let start = marquee.start + offset - origin;
+            let end = marquee.current - origin;
+            out.extend(crate::explorer::marquee_box(
+                start,
+                end,
+                self.list_bounds.get().size,
+            ));
+        }
+        out
+    }
+
+    /// Ctrl+A: every item shown.
+    fn select_all(&mut self, cx: &mut Context<Self>) {
+        self.selected = self.shown_items().collect();
+        cx.notify();
+    }
+
+    /// Esc unwinds one level at a time (dialog -> menu -> selection -> filter -> leave the page).
     fn close(&mut self, cx: &mut Context<Self>) {
-        if self.ask.take().is_some() || self.menu.take().is_some() {
+        if self.ask.is_some() {
+            self.dismiss_ask(cx);
+        } else if self.menu.take().is_some() {
             cx.notify();
         } else if !self.selected.is_empty() {
             self.selected.clear();
             cx.notify();
+        } else if self.filter.is_active() {
+            self.search.update(cx, SearchBox::clear);
         } else {
             cx.emit(RecycleEvent::Close);
         }
@@ -390,7 +1282,115 @@ impl RecycleBin {
     fn restore_chosen(&mut self, cx: &mut Context<Self>) {
         self.menu = None;
         let items = self.chosen();
-        self.run(Job::Restore, items, cx);
+        self.run(Job::Restore, items, None, cx);
+    }
+
+    /// Moves `items` out of the bin into the folder `dest`, as File Explorer does when they are
+    /// dragged to a folder or cut and pasted there (#739): each keeps its original name. Done as
+    /// a restore is: in the background, counted in the status line, errors in the message.
+    pub(crate) fn restore_to(
+        &mut self,
+        items: Vec<RecycledItem>,
+        dest: PathBuf,
+        cx: &mut Context<Self>,
+    ) {
+        self.menu = None;
+        self.run(Job::Restore, items, Some(dest), cx);
+    }
+
+    /// What a drag that starts on item `ix` carries: the selection if the item is in it, else the
+    /// item alone, as in the file list.
+    pub(crate) fn drag_items(&self, ix: usize) -> Vec<RecycledItem> {
+        if self.selected.contains(&ix) {
+            self.chosen()
+        } else {
+            self.items.get(ix).cloned().into_iter().collect()
+        }
+    }
+
+    /// Tells the page which tab it is in, whose list hears the drops of what is dragged out of it.
+    pub(crate) fn set_runner(&mut self, runner: WeakEntity<Explorer>) {
+        self.runner = Some(runner);
+    }
+
+    /// Ctrl+X, or Cut in the menu: the selection waits to be pasted into a folder, which restores
+    /// it there (#739). The clipboard gets the names as text, so only Arke's folders paste them.
+    fn cut_chosen(&mut self, cx: &mut Context<Self>) {
+        self.menu = None;
+        let items = self.chosen();
+        if items.is_empty() || Self::busy(cx).is_some() || self.ask.is_some() {
+            cx.notify();
+            return;
+        }
+        let names = items
+            .iter()
+            .map(|item| item.name.as_str())
+            .collect::<Vec<_>>()
+            .join("\r\n");
+        let items = Arc::new(items);
+        let shell = Arc::clone(&self.shell);
+        let (tx, rx) = flume::bounded(1);
+        spawn_thread("recycle-cut", move || {
+            let set = shell.set_clipboard_text(&names);
+            let _ = tx.send(set.map(|()| shell.clipboard_seq()));
+        });
+        cx.spawn(async move |this, cx| {
+            let Ok(set) = rx.recv_async().await else {
+                return;
+            };
+            let _ = this.update(cx, |this, cx| {
+                match set {
+                    Ok(seq) => cx.set_global(BinCut { seq, items }),
+                    Err(error) => {
+                        this.failure_keys.take = true;
+                        this.failure = Some(t!("clip.failed", error = error).into_owned().into());
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
+    /// Asks about the whole bin without showing the page ([`Self::only_asks`]); the keyboard is in
+    /// `back`, what the window shows, until the question is up and after it.
+    pub(crate) fn ask_only(
+        shell: Arc<dyn Shell>,
+        job: Job,
+        back: FocusHandle,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let mut this = Self::new(shell, window, cx);
+        window.focus(&back, cx);
+        this.focus = back;
+        this.only_asks = true;
+        this.ask_whole(job, cx);
+        this
+    }
+
+    /// Empty Recycle Bin or Restore all, asked for from outside the page (the sidebar's row
+    /// menu, #679): asks as the page's own buttons do, once the whole bin is listed (those
+    /// buttons wait for it too, since they act on all of it).
+    pub(crate) fn ask_whole(&mut self, job: Job, cx: &mut Context<Self>) {
+        if self.complete {
+            self.ask_all(job, cx);
+        } else {
+            self.queued_ask = Some(job);
+            cx.notify();
+        }
+    }
+
+    /// Asks about all of the bin's items, if the page offers that now (as its buttons do).
+    fn ask_all(&mut self, job: Job, cx: &mut Context<Self>) {
+        if self.whole_bin_offered(cx) {
+            self.ask(job, self.items.clone(), true, cx);
+        } else if self.only_asks {
+            let empty = self.items.is_empty();
+            let empty = empty.then(|| t!("recycle.empty").into_owned().into());
+            cx.emit(RecycleEvent::Asked(Ok(empty)));
+        }
     }
 
     fn ask_purge_chosen(&mut self, cx: &mut Context<Self>) {
@@ -400,17 +1400,45 @@ impl RecycleBin {
     }
 
     fn ask(&mut self, job: Job, items: Vec<RecycledItem>, all: bool, cx: &mut Context<Self>) {
-        if items.is_empty() || Self::busy(cx).is_some() {
+        // One question at a time: Delete again while it asks doesn't ask anew.
+        if items.is_empty() || Self::busy(cx).is_some() || self.ask.is_some() {
             cx.notify();
             return;
         }
+        self.ask_keys.keys.let_go();
         self.ask = Some(Ask { job, items, all });
         cx.notify();
     }
 
+    /// The open confirmation's keys, for the folder's confirmation keys (`confirm_keys`).
+    fn open_ask_keys(&mut self) -> Option<&mut ConfirmKeys> {
+        self.ask.as_ref()?;
+        Some(&mut self.ask_keys.keys)
+    }
+
+    /// A button of the confirmation pressed from the keyboard (Enter, Space, Y, N, Esc), as its
+    /// click does.
+    fn press_ask(&mut self, button: ConfirmButton, _: &mut Window, cx: &mut Context<Self>) {
+        match button {
+            ConfirmButton::Ok => {
+                if let Some(ask) = self.ask.take() {
+                    self.run(ask.job, ask.items, None, cx);
+                }
+                cx.notify();
+            }
+            ConfirmButton::Cancel => self.dismiss_ask(cx),
+        }
+    }
+
+    /// Enter: the question asked, or else the item's menu (Restore, its original location,
+    /// Delete permanently), so Enter on a deleted item does something a screen reader user can
+    /// follow (#795). File Explorer shows the item's properties; Arke has no such page for a
+    /// deleted item, and its menu holds everything that can be done with one.
     fn confirm(&mut self, cx: &mut Context<Self>) {
         if let Some(ask) = self.ask.take() {
-            self.run(ask.job, ask.items, cx);
+            self.run(ask.job, ask.items, None, cx);
+        } else if self.menu.is_none() {
+            self.menu_from_keys(cx);
         }
     }
 
@@ -425,15 +1453,30 @@ impl RecycleBin {
     /// Restore or permanently delete in the background, then reload and report the count in the
     /// command bar. A permanent delete is Arke's own (no Windows dialogs): it is listed in the
     /// operation center and shows a progress toast with Cancel; failures stay in an error toast.
-    fn run(&mut self, job: Job, items: Vec<RecycledItem>, cx: &mut Context<Self>) {
+    ///
+    /// A restore with a folder (`to`) moves the items there instead of back where they were
+    /// deleted from ([`Self::restore_to`]).
+    fn run(
+        &mut self,
+        job: Job,
+        items: Vec<RecycledItem>,
+        to: Option<PathBuf>,
+        cx: &mut Context<Self>,
+    ) {
         if items.is_empty() || Self::busy(cx).is_some() {
             return;
         }
         self.notice = None;
         self.failure = None;
+        self.admin = None;
+        // A permanent delete refused for lack of permission asks to go on as administrator
+        // (#1218); not when the page only asks for another one.
+        let asked = (job == Job::Purge && !self.only_asks).then(|| items.clone());
         let shell = Arc::clone(&self.shell);
         let owner = self.owner;
         let count = items.len();
+        // Where each item was deleted from, to tell which of them a failed purge still holds.
+        let origins: Vec<PathBuf> = items.iter().map(|i| i.from.join(&i.name)).collect();
         let (center_job, progress) = if job == Job::Purge {
             let subject = items.first().map(|item| (item.name.clone(), count));
             let (id, progress) = OpCenter::begin(cx, PURGE_VERB, subject);
@@ -445,9 +1488,10 @@ impl RecycleBin {
         cx.notify();
         let (tx, rx) = flume::bounded(1);
         spawn_thread("recycle-op", move || {
-            let result = match job {
-                Job::Restore => shell.recycle_restore(&items, owner),
-                Job::Purge => shell.recycle_purge(&items, &progress),
+            let result = match (job, &to) {
+                (Job::Restore, Some(dest)) => shell.recycle_restore_to(&items, dest, owner),
+                (Job::Restore, None) => shell.recycle_restore(&items, owner),
+                (Job::Purge, _) => shell.recycle_purge(&items, &progress),
             };
             let _ = tx.send(result);
         });
@@ -455,6 +1499,19 @@ impl RecycleBin {
             let result = rx.recv_async().await;
             // Cancelled after some items failed or with one half deleted: both are said.
             let stopped = matches!(result, Ok(Err(ShellError::Stopped { .. })));
+            // Some items deleted and some not: both counts are said (#899).
+            let tally = match &result {
+                Ok(Err(ShellError::Items { failed })) if job == Job::Purge => {
+                    Some(purge_tally(&origins, failed))
+                }
+                _ => None,
+            };
+            let refused = match (&result, &asked) {
+                (Ok(Err(ShellError::Items { failed })), Some(asked)) => {
+                    Some((admin::refused(asked, failed), admin::only_refused(failed)))
+                }
+                _ => None,
+            };
             let result = match result {
                 Ok(result) => result.map_err(|e| e.to_string()),
                 // The thread died without an answer.
@@ -468,27 +1525,8 @@ impl RecycleBin {
                 }
             });
             let _ = this.update(cx, |this, cx| {
-                this.notice = match &result {
-                    Ok(OpOutcome::Done) => Some(
-                        match job {
-                            Job::Restore => tn!("recycle.restored", count),
-                            Job::Purge => tn!("recycle.purged", count),
-                        }
-                        .into_owned()
-                        .into(),
-                    ),
-                    Ok(OpOutcome::Cancelled) => match job {
-                        Job::Purge => {
-                            Some(t!("ops.cancelled", op = t!(PURGE_VERB)).into_owned().into())
-                        }
-                        // The user canceled in the Windows dialog; no need to say it again.
-                        Job::Restore => None,
-                    },
-                    Err(_) if stopped => {
-                        Some(t!("ops.cancelled", op = t!(PURGE_VERB)).into_owned().into())
-                    }
-                    Err(_) => None,
-                };
+                this.notice = job_notice(job, count, &result, stopped, tally);
+                this.failure_keys.take = result.is_err();
                 this.failure = result.err().map(|why| {
                     if stopped {
                         return why.into();
@@ -499,76 +1537,111 @@ impl RecycleBin {
                     };
                     t!("ops.failed", op = op, error = why).into_owned().into()
                 });
+                if let Some((refused, only)) = refused {
+                    this.ask_admin(refused, only);
+                }
                 this.selected.clear();
                 this.cursor = None;
-                this.reload(cx);
+                if this.only_asks {
+                    let said = match this.failure.take() {
+                        Some(why) => Err(why),
+                        None => Ok(this.notice.take()),
+                    };
+                    cx.emit(RecycleEvent::Asked(said));
+                } else {
+                    this.reload(cx);
+                }
                 cx.emit(RecycleEvent::Changed);
                 cx.notify();
             });
         })
         .detach();
     }
+}
 
-    #[cfg(test)]
-    pub(crate) fn items_for_test(&self) -> Vec<String> {
-        self.items.iter().map(|item| item.name.clone()).collect()
+/// What the page says once a restore or permanent delete of `count` items ended with `result`:
+/// done, cancelled (`stopped`: after some items failed), or how many went when some failed
+/// (`tally`, #899). `None` when the failure says it all, or a restore was cancelled in Windows'
+/// own dialog.
+fn job_notice(
+    job: Job,
+    count: usize,
+    result: &Result<OpOutcome, String>,
+    stopped: bool,
+    tally: Option<(usize, usize)>,
+) -> Option<SharedString> {
+    let cancelled = || Some(t!("ops.cancelled", op = t!(PURGE_VERB)).into_owned().into());
+    match result {
+        Ok(OpOutcome::Done) => Some(
+            match job {
+                Job::Restore => tn!("recycle.restored", count),
+                Job::Purge => tn!("recycle.purged", count),
+            }
+            .into_owned()
+            .into(),
+        ),
+        Ok(OpOutcome::Cancelled) => match job {
+            Job::Purge => cancelled(),
+            // The user canceled in the Windows dialog; no need to say it again.
+            Job::Restore => None,
+        },
+        Err(_) if stopped => cancelled(),
+        Err(_) => tally
+            .filter(|&(deleted, _)| deleted > 0)
+            .map(|(deleted, failed)| {
+                tn!("recycle.purged_partial", deleted, failed = failed)
+                    .into_owned()
+                    .into()
+            }),
     }
+}
 
-    #[cfg(test)]
-    pub(crate) fn select_for_test(&mut self, names: &[&str]) {
-        self.selected = self
-            .items
-            .iter()
-            .enumerate()
-            .filter(|(_, item)| names.contains(&item.name.as_str()))
-            .map(|(ix, _)| ix)
-            .collect();
-    }
-
-    /// Tests: press a command bar button (restore, delete permanently, restore all, empty); returns
-    /// whether a confirmation opened.
-    #[cfg(test)]
-    pub(crate) fn press_for_test(&mut self, job: Job, all: bool, cx: &mut Context<Self>) -> bool {
-        match (job, all) {
-            (Job::Restore, false) => self.restore_chosen(cx),
-            (Job::Purge, false) => self.ask_purge_chosen(cx),
-            (job, true) => self.ask(job, self.items.clone(), true, cx),
-        }
-        self.ask.is_some()
-    }
-
-    /// Tests: the error toast's text, the command bar status, and whether a permanent delete runs.
-    #[cfg(test)]
-    pub(crate) fn failure_for_test(&self) -> Option<String> {
-        self.failure.as_ref().map(ToString::to_string)
-    }
-
-    #[cfg(test)]
-    pub(crate) fn status_for_test(&self, cx: &App) -> String {
-        self.status(cx).to_string()
-    }
-
-    #[cfg(test)]
-    pub(crate) fn purging_for_test(cx: &App) -> bool {
-        Self::progress(cx).is_some()
-    }
-
-    #[cfg(test)]
-    pub(crate) fn answer_for_test(&mut self, yes: bool, cx: &mut Context<Self>) {
-        if yes {
-            self.confirm(cx);
-        } else {
-            self.ask = None;
-        }
-    }
+/// How a permanent delete of `origins` (each item's original path) ended when some items failed:
+/// the items that went, and the items with at least one failure at or inside their path. A folder
+/// that failed on one file inside counts once.
+fn purge_tally(origins: &[PathBuf], failed: &[ItemFailure]) -> (usize, usize) {
+    let held = origins
+        .iter()
+        .filter(|origin| {
+            failed
+                .iter()
+                .any(|f| arke_core::path::is_within(&f.path, origin))
+        })
+        .count();
+    (origins.len() - held, held)
 }
 
 impl Render for RecycleBin {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        crate::redraw::drawing(cx.entity_id());
+        if self.only_asks {
+            self.sync_ask_keys(window, cx);
+            // As big as the window, which the question is centered in.
+            return div()
+                .absolute()
+                .inset_0()
+                .children(self.render_ask(cx))
+                .into_any_element();
+        }
+        self.render_page(window, cx)
+    }
+}
+
+impl RecycleBin {
+    fn render_page(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+        self.scale = window.scale_factor();
+        // What the rows ask of the media cache this frame replaces what they asked before.
+        if let Some(media) = &self.media {
+            let (window_id, view) = (window.window_handle().window_id(), cx.entity_id());
+            media.update(cx, |m, cx| m.drawing(window_id, view, cx));
+        }
+        self.sync_menu_keys(window, cx);
+        self.sync_ask_keys(window, cx);
+        self.sync_failure_keys(window, cx);
         let wide = window.viewport_size().width >= from_column_from();
-        let body = if let Some(error) = self.error.clone() {
+        let body = if let Some(error) = self.error.clone().filter(|_| self.items.is_empty()) {
             message(Icon::Trash, error, None)
-        } else if !self.loaded {
+        } else if self.shows_loading() {
             message(Icon::Trash, t!("recycle.loading").into_owned().into(), None)
         } else if self.items.is_empty() {
             message(
@@ -576,10 +1649,12 @@ impl Render for RecycleBin {
                 t!("recycle.empty").into_owned().into(),
                 Some(t!("recycle.empty_hint").into_owned().into()),
             )
+        } else if self.row_count() == 0 {
+            message(Icon::Search, t!("list.no_match").into_owned().into(), None)
         } else {
             let list = uniform_list(
                 "recycle-rows",
-                self.items.len(),
+                self.row_count(),
                 cx.processor(move |this, range: Range<usize>, _, cx| {
                     this.render_rows(range, wide, cx)
                 }),
@@ -593,7 +1668,15 @@ impl Render for RecycleBin {
                 .flex_col()
                 .flex_1()
                 .min_h_0()
+                .debug_selector(|| "recycle-list".to_owned())
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(|this, event: &MouseDownEvent, _, cx| {
+                        this.list_pressed(event, cx);
+                    }),
+                )
                 .child(list)
+                .children(self.render_marquee(cx))
                 .child(crate::scrollbar::scrollbar(
                     self.scroll.0.borrow().base_handle.clone(),
                     Rc::clone(&self.scrollbar_drag),
@@ -602,35 +1685,56 @@ impl Render for RecycleBin {
         };
         div()
             .id("recycle-bin")
-            .a11y_list(|| t!("recycle.title").into_owned(), self.items.len())
+            .a11y_list(|| t!("recycle.title").into_owned(), self.row_count())
             .key_context(CONTEXT)
             .track_focus(&self.focus)
             .on_action(cx.listener(|this, _: &RecycleClose, _, cx| this.close(cx)))
             .on_action(cx.listener(|this, _: &RecycleSelectAll, _, cx| this.select_all(cx)))
             .on_action(cx.listener(|this, _: &RecyclePurge, _, cx| this.ask_purge_chosen(cx)))
+            .on_action(cx.listener(|this, _: &RecycleCut, _, cx| this.cut_chosen(cx)))
             .on_action(cx.listener(|this, _: &RecycleReload, _, cx| this.reload(cx)))
-            .on_action(cx.listener(|this, _: &RecycleUp, _, cx| this.move_cursor(false, cx)))
-            .on_action(cx.listener(|this, _: &RecycleDown, _, cx| this.move_cursor(true, cx)))
+            .on_action(cx.listener(|this, _: &RecycleUp, _, cx| {
+                this.move_cursor(Step::Prev, cx);
+            }))
+            .on_action(cx.listener(|this, _: &RecycleDown, _, cx| {
+                this.move_cursor(Step::Next, cx);
+            }))
+            .on_action(cx.listener(|this, _: &RecycleFirst, _, cx| {
+                this.move_cursor(Step::First, cx);
+            }))
+            .on_action(cx.listener(|this, _: &RecycleLast, _, cx| {
+                this.move_cursor(Step::Last, cx);
+            }))
+            .on_action(cx.listener(|this, _: &RecyclePageUp, _, cx| {
+                this.move_cursor(Step::PageUp, cx);
+            }))
+            .on_action(cx.listener(|this, _: &RecyclePageDown, _, cx| {
+                this.move_cursor(Step::PageDown, cx);
+            }))
             .on_action(cx.listener(|this, _: &RecycleConfirm, _, cx| this.confirm(cx)))
+            .on_action(cx.listener(|this, _: &RecycleMenu, _, cx| this.menu_from_keys(cx)))
             .relative()
             .size_full()
             .flex()
             .flex_col()
             .child(self.render_commands(cx))
-            .when(self.loaded && !self.items.is_empty(), |d| {
+            .when(!self.items.is_empty(), |d| {
                 d.child(self.render_header(wide, cx))
             })
             .child(body)
             .children(self.render_toasts(cx))
             .children(self.render_menu(window, cx))
+            .children(self.render_menu_keys(cx))
             .children(self.render_ask(cx))
+            .into_any_element()
     }
 }
 
 impl RecycleBin {
     /// Command bar status: what's running or just finished, otherwise item count and size.
     fn status(&self, cx: &App) -> SharedString {
-        let total: u64 = self.items.iter().map(|item| item.size).sum();
+        // While filtered: the items shown.
+        let total: u64 = self.shown_items().map(|ix| self.items[ix].size).sum();
         let chosen: u64 = self
             .selected
             .iter()
@@ -641,21 +1745,49 @@ impl RecycleBin {
             (Some(Job::Restore), _) => t!("recycle.restoring").into_owned().into(),
             (Some(Job::Purge), _) => t!("recycle.purging").into_owned().into(),
             (None, Some(notice)) => notice.clone(),
-            (None, None) if !self.loaded || self.items.is_empty() => SharedString::default(),
-            (None, None) if self.selected.is_empty() => tn!(
-                "recycle.summary",
-                self.items.len(),
-                size = format_size(total)
-            )
-            .into_owned()
-            .into(),
-            (None, None) => t!(
+            (None, None) if self.items.is_empty() => SharedString::default(),
+            (None, None) if !self.selected.is_empty() => t!(
                 "recycle.selected",
                 count = format_count(self.selected.len()),
                 size = format_size(chosen)
             )
             .into_owned()
             .into(),
+            // The first items of a big bin show while the rest is read.
+            (None, None) if self.listing.as_ref().is_some_and(|l| l.pending.is_none()) => {
+                tn!("recycle.listing", self.items.len()).into_owned().into()
+            }
+            (None, None) => tn!(
+                "recycle.summary",
+                self.row_count(),
+                size = format_size(total)
+            )
+            .into_owned()
+            .into(),
+        }
+    }
+
+    /// Closes the error message; the keyboard on its Close goes back to the items.
+    fn close_failure(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.failure = None;
+        if self.failure_keys.close.is_focused(window) {
+            window.focus(&self.focus, cx);
+        }
+        cx.notify();
+    }
+
+    /// Each frame: a failed restore or delete puts the keyboard on the message's Close when it
+    /// was on the items, and a Close that is gone gives it back (#795).
+    fn sync_failure_keys(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let take = std::mem::take(&mut self.failure_keys.take);
+        if self.failure.is_none() {
+            if self.failure_keys.close.is_focused(window) {
+                window.focus(&self.focus, cx);
+            }
+            return;
+        }
+        if take && self.focus.is_focused(window) {
+            window.focus(&self.failure_keys.close, cx);
         }
     }
 
@@ -673,15 +1805,28 @@ impl RecycleBin {
         } else {
             crate::op_center::ToastDelays::track(cx, "purge", false);
         }
+        toasts.extend(self.admin_card(cx));
         if let Some(failure) = &self.failure {
-            toasts.push(crate::explorer::error_toast(
-                "recycle-error",
-                failure.to_string(),
-                cx.listener(|this, _: &ClickEvent, _, cx| {
-                    this.failure = None;
-                    cx.notify();
-                }),
-            ));
+            toasts.push(
+                div()
+                    .key_context(TOAST_CONTEXT)
+                    .on_action(cx.listener(|this, _: &RecycleToastPress, window, cx| {
+                        this.close_failure(window, cx);
+                    }))
+                    .on_action(cx.listener(|this, _: &RecycleToastLeave, window, cx| {
+                        window.focus(&this.focus, cx);
+                        cx.notify();
+                    }))
+                    .child(crate::explorer::error_toast_keyed(
+                        "recycle-error",
+                        failure.to_string(),
+                        cx.listener(|this, _: &ClickEvent, window, cx| {
+                            this.close_failure(window, cx);
+                        }),
+                        &self.failure_keys.close,
+                    ))
+                    .into_any_element(),
+            );
         }
         if toasts.is_empty() {
             return None;
@@ -691,7 +1836,7 @@ impl RecycleBin {
                 .absolute()
                 .right(theme::s_16())
                 .bottom(theme::s_16())
-                .w(crate::theme::scaled_px(360.))
+                .w(crate::explorer::toast_width())
                 .flex()
                 .flex_col()
                 .gap(theme::s_8())
@@ -705,7 +1850,7 @@ impl RecycleBin {
         let status = self.status(cx);
         let idle = Self::busy(cx).is_none();
         let some = idle && !self.selected.is_empty();
-        let any = idle && !self.items.is_empty();
+        let any = self.whole_bin_offered(cx);
         div()
             .flex_none()
             .h(theme::h_ctx())
@@ -717,6 +1862,13 @@ impl RecycleBin {
             .border_color(theme::line())
             .child(
                 div()
+                    .id("recycle-status")
+                    // What is running, what just finished or failed, and the count: a screen
+                    // reader user needs it as much as a sighted one.
+                    .a11y_text({
+                        let status = status.clone();
+                        move || status.to_string()
+                    })
                     .flex_1()
                     .min_w_0()
                     .px(theme::s_8())
@@ -805,7 +1957,7 @@ impl RecycleBin {
                 d.child(self.header_cell(
                     t!("recycle.col_from"),
                     Column::From,
-                    Some(theme::col_location()),
+                    Some(crate::prefs::width(crate::prefs::Col::Location)),
                     cx,
                 ))
             })
@@ -848,6 +2000,7 @@ impl RecycleBin {
         let label: SharedString = label.to_string().into();
         let cell = div()
             .id(SharedString::from(format!("recycle-header-{column:?}")))
+            .debug_selector(move || format!("recycle-header-{column:?}"))
             .a11y_column_header(label.clone(), active.then_some(self.sort.1))
             .flex()
             .h_full()
@@ -865,12 +2018,86 @@ impl RecycleBin {
                 this.set_sort(column, cx);
             }));
         match width {
-            Some(w) if column == Column::Size => cell.w(w).flex_none().justify_end(),
-            Some(w) => cell.w(w).flex_none(),
-            None => cell.flex_1().min_w_0(),
+            Some(w) => {
+                let cell = if column == Column::Size {
+                    cell.w(w).flex_none().justify_end()
+                } else {
+                    cell.w(w).flex_none()
+                };
+                // The same widths the Details view and the search results keep.
+                let resize = match column {
+                    Column::From => crate::prefs::Col::Location,
+                    Column::Deleted => crate::prefs::Col::Modified,
+                    Column::Size => crate::prefs::Col::Size,
+                    Column::Name => return cell.into_any_element(),
+                };
+                cell.relative()
+                    .child(self.column_resize_handle(resize, cx))
+                    .into_any_element()
+            }
+            None => cell.flex_1().min_w_0().into_any_element(),
         }
     }
 
+    /// Divider in the gap before a column, on its left edge: the name takes what is left, so the
+    /// columns sit against the right edge and dragging it left widens the column. Like the Details
+    /// view's dividers; a double-click gives the column its default width back.
+    fn column_resize_handle(
+        &self,
+        col: crate::prefs::Col,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        use crate::splitter::{DragEnd, Look, Splitter};
+        // Columns are 12 px apart: the divider sits in the middle, 8 px wide for an easy grab.
+        let hit = div()
+            .absolute()
+            .top_0()
+            .bottom_0()
+            .left(px(-10.))
+            .w(theme::scaled_px(8.))
+            .flex()
+            .justify_center();
+        let line = div()
+            .w(px(1.))
+            .h(theme::scaled_px(14.))
+            .my_auto()
+            .bg(theme::line());
+        let dragging = self.col_drag.is_some_and(|d| d.0 == col);
+        Splitter::new(
+            ("recycle-col-resize", col as usize),
+            gpui::CursorStyle::ResizeLeftRight,
+        )
+        .look(Look::Subtle)
+        .dragging(dragging)
+        .on_start(cx.listener(move |this, e: &MouseDownEvent, _, _| {
+            this.col_drag = Some((col, e.position.x, crate::prefs::width(col)));
+        }))
+        .on_double_click(cx.listener(move |_, _: &MouseDownEvent, _, cx| {
+            crate::prefs::set_width(col, None, cx);
+            crate::prefs::save_widths(cx);
+        }))
+        // The column's right edge stays put, its left edge follows the pointer.
+        .on_drag(cx.listener(move |this, e: &MouseMoveEvent, _, cx| {
+            if let Some((c, from, start)) = this.col_drag
+                && c == col
+            {
+                crate::prefs::set_width(col, Some(start + from - e.position.x), cx);
+                cx.notify();
+            }
+        }))
+        .on_end(cx.listener(|this, _: &DragEnd, _, cx| {
+            if this.col_drag.take().is_some() {
+                crate::prefs::save_widths(cx);
+                cx.notify();
+            }
+        }))
+        .render(hit, line)
+    }
+
+    #[expect(
+        clippy::too_many_lines,
+        reason = "one row's cells, events and marquee hooks in order"
+    )]
     fn render_rows(
         &mut self,
         range: Range<usize>,
@@ -878,20 +2105,35 @@ impl RecycleBin {
         cx: &mut Context<Self>,
     ) -> Vec<AnyElement> {
         let full_dates = crate::prefs::full_dates();
+        let images = self.row_images(&range, cx);
+        // Cut items are drawn faded while the clipboard still holds them, like the file list's.
+        let cut_items = cx
+            .try_global::<BinCut>()
+            .filter(|cut| cut.seq == self.shell.clipboard_seq())
+            .map(|cut| Arc::clone(&cut.items));
+        let cut: std::collections::HashSet<&str> =
+            cut_items.as_deref().map_or_else(Default::default, |items| {
+                items.iter().map(|item| item.now.as_str()).collect()
+            });
+        let page = cx.weak_entity();
+        let first = range.start;
         range
-            .filter_map(|ix| {
+            .filter_map(|row| {
+                let ix = self.item_at(row)?;
                 let item = self.items.get(ix)?;
                 let selected = self.selected.contains(&ix);
-                let kind = if item.is_dir {
-                    FileKind::Folder
-                } else {
-                    let ext = item
-                        .name
-                        .rsplit_once('.')
-                        .map_or("", |(_, ext)| ext)
-                        .to_lowercase();
-                    kind_for_extension(&ext)
-                };
+                let faded = cut.contains(item.now.as_str());
+                let image = images.get(row - first).cloned().flatten();
+                // Dragged to a folder, the item is moved out of the bin there (#739).
+                let drag = self.runner.clone().map(|source| {
+                    DraggedFiles::from_recycled(
+                        source,
+                        RecycledDrag {
+                            page: page.clone(),
+                            ix,
+                        },
+                    )
+                });
                 let deleted = item.deleted.map_or_else(String::new, |time| {
                     if full_dates {
                         self.shell.format_time(time)
@@ -909,7 +2151,7 @@ impl RecycleBin {
                 let label = || item_a11y_label(item, &deleted, &size);
                 let row = div()
                     .id(("recycle-row", ix))
-                    .a11y_item(ix, selected, self.cursor == Some(ix), label)
+                    .a11y_item(row, selected, self.cursor == Some(ix), label)
                     .relative()
                     .w_full()
                     .h(theme::h_row())
@@ -920,7 +2162,21 @@ impl RecycleBin {
                     .rounded(theme::r_8())
                     .when(selected, |d| d.bg(theme::selection()))
                     .when(!selected, |d| d.hover(|s| s.bg(theme::wash())))
-                    .child(kind_icon(kind, theme::icon()))
+                    .when(faded, |d| d.opacity(0.5))
+                    .when_some(drag, |d, dragged| {
+                        d.on_drag(dragged, |dragged, grab, _, cx| {
+                            let preview = DragPreview::start(dragged, grab, cx);
+                            cx.new(|_| preview)
+                        })
+                    })
+                    .children(self.cursor_probe(ix))
+                    .child(entry_visual(
+                        &row_entry(item),
+                        image,
+                        theme::icon(),
+                        theme::icon(),
+                        self.scale,
+                    ))
                     .child(
                         div()
                             .flex_1()
@@ -930,23 +2186,19 @@ impl RecycleBin {
                     )
                     .when(wide, |d| {
                         d.child(
-                            div()
-                                .w(theme::col_location())
-                                .flex_none()
-                                .overflow_hidden()
-                                .whitespace_nowrap()
-                                // Elide the start of long paths; the last folder is what matters.
-                                .text_ellipsis_start()
-                                .text_color(theme::text_muted())
-                                .child(SharedString::from(item.from.display().to_string())),
+                            // A long path loses its middle, as search results' Location does
+                            // (#625): the drive stays, and so does the folder it was in (#1218).
+                            crate::explorer::location_box(crate::prefs::width(
+                                crate::prefs::Col::Location,
+                            ))
+                            .text_color(theme::text_muted())
+                            .child(SharedString::from(item.from.display().to_string())),
                         )
                     })
                     .child(
-                        div()
-                            .w(crate::prefs::modified_width())
-                            .flex_none()
-                            .text_color(theme::text_muted())
-                            .child(deleted),
+                        // The file list's date cell: one line, ending in "…" when the column is
+                        // narrower than the date (#1304: it wrapped to two lines).
+                        crate::explorer::date_cell(deleted.into(), crate::prefs::modified_width()),
                     )
                     .child(
                         div()
@@ -956,6 +2208,10 @@ impl RecycleBin {
                             .justify_end()
                             .text_color(theme::text_muted())
                             .child(size),
+                    )
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|this, _: &MouseDownEvent, _, _| this.row_pressed = true),
                     )
                     .on_click(cx.listener(move |this, event: &ClickEvent, _, cx| {
                         this.click_row(ix, event, cx);
@@ -975,6 +2231,61 @@ impl RecycleBin {
                 )
             })
             .collect()
+    }
+
+    /// The thumbnails and icons of the rows in `range` (once loaded; `None` where a row has only
+    /// its kind icon), asked of the shared media cache like a file list's visible items: the
+    /// `$R` file is what is read, in the background, so nothing waits on it (#372).
+    fn row_images(
+        &self,
+        range: &Range<usize>,
+        cx: &mut Context<Self>,
+    ) -> Vec<Option<Arc<gpui::RenderImage>>> {
+        let Some(media) = self.media.clone() else {
+            return Vec::new();
+        };
+        let thumbnails = crate::settings::SettingsStore::global(cx)
+            .read(cx)
+            .settings
+            .show_thumbnails;
+        let icon = f32::from(theme::icon());
+        let icon_px = crate::media::icon_source_px(icon, self.scale);
+        let thumb_px = thumbnails.then(|| arke_core::thumbs::source_size(icon, self.scale.max(1.)));
+        let keys: Vec<Option<MediaKey>> = range
+            .clone()
+            .map(|row| {
+                let item = self.items.get(self.item_at(row)?)?;
+                let path = PathBuf::from(&item.now);
+                // Only on a local disk: the first look at a drive is answered in the background,
+                // and the page is drawn again then.
+                let local = media.update(cx, |m, _| m.media_allowed(&path));
+                let entry = row_entry(item);
+                let key = if local {
+                    MediaKey::at(path, &entry, thumb_px)
+                } else {
+                    MediaKey::type_icon(&entry)
+                };
+                key.map(|key| key.with_icon_px(icon_px))
+            })
+            .collect();
+        let view = cx.entity_id();
+        let wanted: Vec<MediaKey> = keys.iter().flatten().cloned().collect();
+        media.update(cx, |m, cx| m.want(view, wanted, cx));
+        let media = media.read(cx);
+        keys.iter()
+            .map(|key| key.as_ref().and_then(|key| media.get_or_nearby(key)))
+            .collect()
+    }
+
+    /// On the cursor's row: notes where it is drawn, for the menu the keyboard opens there.
+    fn cursor_probe(&self, ix: usize) -> Option<AnyElement> {
+        (self.cursor == Some(ix)).then(|| {
+            let cell = Rc::clone(&self.cursor_at);
+            canvas(move |bounds, _, _| cell.set(Some(bounds)), |_, (), _, _| {})
+                .absolute()
+                .size_full()
+                .into_any_element()
+        })
     }
 
     /// Context menu: restore, open original location (single selection), delete permanently. It
@@ -1025,48 +2336,70 @@ impl RecycleBin {
 
     /// The context menu's rows, drawn in its own window.
     fn menu_panel(&self, cx: &mut Context<Self>) -> AnyElement {
+        use crate::components::MenuRow;
         let one = self.selected.len() == 1;
+        let picks = self.menu_rows();
+        let lit = |pick: MenuPick| {
+            self.menu_row
+                .and_then(|row| picks.get(row))
+                .is_some_and(|(p, ..)| *p == pick)
+        };
+        // The row's text with its access key underlined, as a folder's menu draws it (#844).
+        let cues = self.menu_cues;
+        let text = |pick: MenuPick| {
+            picks
+                .iter()
+                .find(|(p, ..)| *p == pick)
+                .map(|(_, label, access)| access_text(label.clone(), *access, cues))
+        };
+        // A menu like the file list's: its surface, rows and motion.
         div()
             .id("recycle-menu")
             .role(gpui::Role::Menu)
             .occlude()
-            .w(menu_w())
-            .p(theme::s_4())
+            .w(theme::menu_min_w())
+            .py(theme::menu_inset())
             .flex()
             .flex_col()
-            .gap(theme::s_2())
-            .rounded(theme::r_8())
+            .rounded(theme::r_12())
             .bg(theme::overlay())
             .shadow(theme::elev_menu())
+            .ui_font()
+            .text_size(theme::fs_14())
+            .text_color(theme::text())
             .child(
-                menu_row(
-                    "recycle-menu-restore",
-                    Icon::Restore,
-                    t!("recycle.restore"),
-                    false,
-                )
-                .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.restore_chosen(cx))),
+                MenuRow::new("recycle-menu-restore", t!("recycle.restore").into_owned())
+                    .icon(Icon::Restore)
+                    .when_some(text(MenuPick::Restore), |row, label| {
+                        row.label_element(label)
+                    })
+                    .highlighted(lit(MenuPick::Restore))
+                    .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.restore_chosen(cx))),
             )
             .when(one, |d| {
                 d.child(
-                    menu_row(
-                        "recycle-menu-origin",
-                        Icon::Open,
-                        t!("recycle.open_from"),
-                        false,
-                    )
-                    .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.open_origin(cx))),
+                    MenuRow::new("recycle-menu-origin", t!("recycle.open_from").into_owned())
+                        .icon(Icon::Open)
+                        .when_some(text(MenuPick::Origin), |row, label| {
+                            row.label_element(label)
+                        })
+                        .highlighted(lit(MenuPick::Origin))
+                        .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.open_origin(cx))),
                 )
             })
             .child(
                 div()
                     .h(px(1.))
-                    .mx(theme::s_4())
-                    .my(theme::s_2())
+                    .mx(theme::s_12())
+                    .my(theme::s_4())
                     .bg(theme::line()),
             )
             .child(
-                menu_row("recycle-menu-purge", Icon::Trash, t!("recycle.purge"), true)
+                MenuRow::new("recycle-menu-purge", t!("recycle.purge").into_owned())
+                    .icon(Icon::Trash)
+                    .danger(true)
+                    .when_some(text(MenuPick::Purge), MenuRow::label_element)
+                    .highlighted(lit(MenuPick::Purge))
                     .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.ask_purge_chosen(cx))),
             )
             .with_animation(
@@ -1077,86 +2410,174 @@ impl RecycleBin {
             .into_any_element()
     }
 
-    /// Confirmation dialog over the page: Enter confirms, Esc or clicking outside cancels.
+    /// Confirmation dialog over the page: Enter confirms, Esc or clicking outside cancels (and it
+    /// fades out).
     fn render_ask(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
-        let ask = self.ask.as_ref()?;
+        use crate::components::{Button, Dialog, DialogButtons};
+        let (ask, leaving) = match (&self.ask, &self.ask_closing) {
+            (Some(ask), _) => (ask, None),
+            (None, Some(ghost)) => (&ghost.value, Some(ghost.id("recycle-ask-leave"))),
+            (None, None) => return None,
+        };
         let (title, body, ok) = ask.text();
         let danger = ask.job == Job::Purge;
+        let keys = &self.ask_keys.keys;
+        // Space held on a button: it shows pressed, as under the mouse.
+        let pressed = if danger {
+            theme::danger_pressed()
+        } else {
+            theme::accent_pressed()
+        };
+        let dialog = Dialog::new("recycle-ask", title)
+            .alert(true)
+            .focus_scope(&keys.scope)
+            .message(body)
+            .leaving(leaving);
         Some(
             deferred(
-                div()
-                    .id("recycle-veil")
-                    .absolute()
-                    .inset_0()
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .bg(theme::veil())
-                    .occlude()
-                    .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
-                        this.ask = None;
-                        cx.notify();
+                // The folder's confirmation keys (#844): Left and Right go from button to button,
+                // Y confirms and N cancels, Enter and Space press the button the keyboard is on.
+                confirm_keys(dialog, Self::open_ask_keys, Self::press_ask, cx)
+                    .on_dismiss(cx.listener(|this, _: &MouseDownEvent, _, cx| {
+                        this.dismiss_ask(cx);
                     }))
-                    .child(
-                        div()
-                            .id("recycle-ask")
-                            .a11y(gpui::Role::AlertDialog, title.clone())
-                            .w(crate::theme::scaled_px(420.))
-                            .p(theme::s_20())
-                            .flex()
-                            .flex_col()
-                            .gap(theme::s_12())
-                            .rounded(theme::r_12())
-                            .bg(theme::overlay())
-                            .shadow(theme::elev_3())
-                            .on_click(|_, _, cx| cx.stop_propagation())
-                            .child(
-                                div()
-                                    .text_size(theme::fs_15())
-                                    .font_weight(theme::FW_STRONG)
-                                    .child(title),
-                            )
-                            .child(div().text_color(theme::text_muted()).child(body))
-                            .child(
-                                div()
-                                    .pt(theme::s_8())
-                                    .flex()
-                                    .justify_end()
-                                    .gap(theme::s_8())
-                                    .child(
-                                        dialog_button(
-                                            "recycle-ask-cancel",
-                                            t!("confirm.cancel").into_owned().into(),
-                                            false,
-                                            false,
-                                        )
-                                        .on_click(
-                                            cx.listener(|this, _: &ClickEvent, _, cx| {
-                                                this.ask = None;
-                                                cx.notify();
-                                            }),
-                                        ),
-                                    )
-                                    .child(
-                                        dialog_button("recycle-ask-ok", ok.into(), true, danger)
-                                            .on_click(cx.listener(
-                                                |this, _: &ClickEvent, _, cx| this.confirm(cx),
-                                            )),
-                                    ),
-                            ),
-                    )
-                    // The veil and the dialog fade in together.
-                    .with_animation("recycle-ask-appear", crate::motion::enter(), |el, t| {
-                        crate::motion::slide_in(el, t, 0., 0.)
-                    }),
+                    .buttons(
+                        DialogButtons::new(
+                            Button::new("recycle-ask-cancel", t!("confirm.cancel").into_owned())
+                                .track_focus(&keys.cancel)
+                                .when(keys.pressed(ConfirmButton::Cancel), |b| {
+                                    b.bg(theme::wash_strong())
+                                })
+                                .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                                    this.dismiss_ask(cx);
+                                })),
+                            Button::new("recycle-ask-ok", ok)
+                                .track_focus(&keys.ok)
+                                .when(keys.pressed(ConfirmButton::Ok), |b| b.bg(pressed))
+                                .on_click(
+                                    cx.listener(|this, _: &ClickEvent, _, cx| this.confirm(cx)),
+                                ),
+                        )
+                        .danger(danger),
+                    ),
             )
             .with_priority(3)
             .into_any_element(),
         )
     }
+
+    /// Cancels the open confirmation: it fades out.
+    fn dismiss_ask(&mut self, cx: &mut Context<Self>) {
+        if let Some(ask) = self.ask.take() {
+            crate::motion::Leaving::start(self, ask, |this| &mut this.ask_closing, cx);
+            if self.only_asks {
+                // Once it has faded out.
+                cx.spawn(async move |this, cx| {
+                    let faded = Duration::from_millis(400);
+                    cx.background_executor().timer(faded).await;
+                    let _ = this.update(cx, |_, cx| cx.emit(RecycleEvent::Asked(Ok(None))));
+                })
+                .detach();
+            }
+        }
+        cx.notify();
+    }
+}
+
+/// The search box on the Recycle Bin filters it, by name and by original location.
+impl FilterPage for RecycleBin {
+    fn filter_target(&self) -> Option<FilterTarget> {
+        Some(FilterTarget::Items)
+    }
+
+    fn search_scope(&self) -> (Icon, SharedString) {
+        (Icon::Trash, t!("recycle.title").into_owned().into())
+    }
+
+    fn search_placeholder(&self) -> SharedString {
+        t!("recycle.search_placeholder").into_owned().into()
+    }
+
+    fn search_box(&self) -> Option<Entity<SearchBox>> {
+        Some(self.search.clone())
+    }
+}
+
+impl FilterItems for RecycleBin {
+    /// The name fuzzily, as a folder's names; the original location by the words typed.
+    const FIELDS: &'static [FieldMatch] = &[FieldMatch::Fuzzy, FieldMatch::Words];
+
+    fn item_filter(&mut self) -> &mut ItemFilter {
+        &mut self.filter
+    }
+
+    fn filter_revision(&self) -> u64 {
+        self.revision
+    }
+
+    fn filter_rows(&self) -> Vec<Box<[String]>> {
+        self.items
+            .iter()
+            .map(|item| vec![item.name.clone(), item.from.display().to_string()].into_boxed_slice())
+            .collect()
+    }
+
+    /// Items filtered out leave the selection and the cursor, as in a folder, so Restore and
+    /// Delete only ever act on rows that show.
+    fn show_filtered(
+        &mut self,
+        shown: Option<Arc<[usize]>>,
+        new_query: bool,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(rows) = &shown {
+            self.selected.retain(|ix| rows.binary_search(ix).is_ok());
+            if self
+                .cursor
+                .is_some_and(|ix| rows.binary_search(&ix).is_err())
+            {
+                self.cursor = None;
+            }
+        }
+        self.shown = shown;
+        if new_query {
+            self.scroll.scroll_to_item(0, ScrollStrategy::Top);
+        }
+        self.notice = None;
+        cx.notify();
+    }
+
+    /// Enter: on to the list, like Down (there is nothing to open here).
+    fn filter_confirm(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.filter_to_list(true, window, cx);
+    }
+
+    fn filter_to_list(&mut self, select_first: bool, window: &mut Window, cx: &mut Context<Self>) {
+        window.focus(&self.focus, cx);
+        if select_first
+            && self.cursor.is_none()
+            && let Some(first) = self.item_at(0)
+        {
+            self.cursor = Some(first);
+            self.selected = BTreeSet::from([first]);
+            self.scroll.scroll_to_item(0, ScrollStrategy::Top);
+        }
+        cx.notify();
+    }
 }
 
 /// Screen reader name of a row: name, original location, date deleted and size.
+/// The listing entry the media cache is asked about for a bin item: named as it was (its type
+/// decides the thumbnail), its time the deletion's, so a thumbnail never outlives the item.
+fn row_entry(item: &RecycledItem) -> Entry {
+    let kind = if item.is_dir {
+        EntryKind::Dir
+    } else {
+        EntryKind::File
+    };
+    Entry::new(item.name.as_str(), kind, item.size, item.deleted, 0)
+}
+
 fn item_a11y_label(item: &RecycledItem, deleted: &str, size: &str) -> String {
     let from = item.from.display().to_string();
     crate::a11y::item_label(&item.name, &[from.as_str(), deleted, size])
@@ -1174,11 +2595,17 @@ fn message(icon: Icon, title: SharedString, hint: Option<SharedString>) -> AnyEl
         .child(
             svg()
                 .path(icon.path())
-                .size(crate::theme::scaled_px(40.))
-                .text_color(theme::text_disabled()),
+                .size(theme::icon_empty())
+                .text_color(theme::text_subtle()),
         )
         .child(
             div()
+                .id("recycle-message")
+                // Read in place of the list, which has no rows to read.
+                .a11y_text({
+                    let title = title.clone();
+                    move || title.to_string()
+                })
                 .text_size(theme::fs_15())
                 .text_color(theme::text_muted())
                 .child(title),
@@ -1192,7 +2619,8 @@ fn message(icon: Icon, title: SharedString, hint: Option<SharedString>) -> AnyEl
         .into_any_element()
 }
 
-/// Command bar button: icon plus label, dimmed when disabled.
+/// Command bar button: icon plus label, dimmed when disabled. The same look as the actions in a
+/// folder's context bar: quiet, and red only under the pointer when it deletes.
 fn command(
     id: &'static str,
     icon: Icon,
@@ -1200,96 +2628,115 @@ fn command(
     enabled: bool,
     danger: bool,
 ) -> gpui::Stateful<gpui::Div> {
-    let color = match (enabled, danger) {
-        (false, _) => theme::text_disabled(),
-        (true, true) => theme::danger(),
-        (true, false) => theme::text(),
-    };
-    div()
-        .id(id)
-        .a11y_lazy(gpui::Role::Button, || label.to_string())
-        .a11y_disabled(!enabled)
-        .flex_none()
-        .h(theme::h_ctl())
-        .px(theme::s_8())
-        .flex()
-        .items_center()
-        .gap(theme::s_6())
-        .rounded(theme::r_8())
-        .text_color(color)
-        .when(enabled, |d| {
-            d.cursor_pointer().hover(|s| s.bg(theme::wash_strong()))
+    use crate::components::{Button, ButtonVariant};
+    Button::new(id, label.to_string())
+        .icon(icon)
+        .variant(if danger {
+            ButtonVariant::QuietDanger
+        } else {
+            ButtonVariant::Quiet
         })
-        .child(
-            svg()
-                .path(icon.path())
-                .size(theme::icon())
-                .text_color(color),
-        )
-        .child(label.to_string())
+        .disabled(!enabled)
+        .into_div()
 }
 
-fn menu_row(
-    id: &'static str,
-    icon: Icon,
-    label: impl std::fmt::Display,
-    danger: bool,
-) -> gpui::Stateful<gpui::Div> {
-    let color = if danger {
-        theme::danger()
-    } else {
-        theme::text()
-    };
-    div()
-        .id(id)
-        .a11y_lazy(gpui::Role::MenuItem, || label.to_string())
-        .h(theme::h_ctl())
-        .px(theme::s_8())
-        .flex()
-        .items_center()
-        .gap(theme::s_8())
-        .rounded(theme::r_4())
-        .cursor_pointer()
-        .text_color(color)
-        .hover(|s| s.bg(theme::wash_strong()))
-        .child(
-            svg()
-                .path(icon.path())
-                .size(theme::icon())
-                .text_color(if danger {
-                    theme::danger()
-                } else {
-                    theme::text_muted()
-                }),
-        )
-        .child(label.to_string())
-}
+#[cfg(test)]
+mod tests {
+    use super::*;
 
-fn dialog_button(
-    id: &'static str,
-    label: SharedString,
-    primary: bool,
-    danger: bool,
-) -> gpui::Stateful<gpui::Div> {
-    div()
-        .id(id)
-        .a11y_button(label.clone())
-        .h(theme::h_ctl())
-        .px(theme::s_16())
-        .flex()
-        .items_center()
-        .rounded(theme::r_8())
-        .cursor_pointer()
-        .when(primary && danger, |d| {
-            d.bg(theme::danger()).text_color(theme::on_signal())
-        })
-        .when(primary && !danger, |d| {
-            d.bg(theme::signal()).text_color(theme::on_signal())
-        })
-        .when(!primary, |d| {
-            d.border_1()
-                .border_color(theme::line_strong())
-                .hover(|s| s.bg(theme::wash()))
-        })
-        .child(label)
+    fn item(name: &str) -> RecycledItem {
+        RecycledItem {
+            now: format!(r"C:\$Recycle.Bin\S-1\$R{name}"),
+            name: name.to_owned(),
+            from: PathBuf::from(r"C:\o"),
+            deleted: None,
+            size: 1,
+            is_dir: false,
+        }
+    }
+
+    /// #899: a purge that left some items says how many went and how many stayed; a folder with
+    /// two failed files inside counts once.
+    #[test]
+    fn a_partly_failed_purge_counts_items_that_went_and_items_that_stayed() {
+        let origins: Vec<PathBuf> = ["a.txt", "dir", "b.txt", "c.txt"]
+            .iter()
+            .map(|n| PathBuf::from(r"C:\o").join(n))
+            .collect();
+        // Joined rather than spelled out, so the separator is the system's.
+        let failure = |names: &[&str]| {
+            ItemFailure::new(
+                names
+                    .iter()
+                    .fold(PathBuf::from(r"C:\o"), |path, name| path.join(name)),
+                arke_core::failure::FailReason::StillBusy,
+                String::new(),
+            )
+        };
+        let failed = [
+            failure(&["b.txt"]),
+            failure(&["dir", "x.txt"]),
+            failure(&["dir", "y.txt"]),
+        ];
+        assert_eq!(purge_tally(&origins, &failed), (2, 2));
+        assert_eq!(purge_tally(&origins, &[]), (4, 0));
+    }
+
+    /// #660: the first batch goes at once, so the page shows it; then a few a second, and what
+    /// is left at the end.
+    #[test]
+    fn batches_go_at_once_then_a_few_times_a_second() {
+        let start = Instant::now();
+        let at = |ms: u64| start + Duration::from_millis(ms);
+        let sent = |batch: Option<Vec<RecycledItem>>| batch.map(|b| b.len());
+        let every = BATCH_EVERY.as_millis() as u64;
+        let mut batcher = Batcher::default();
+        assert_eq!(
+            sent(batcher.add(vec![item("a")], start)),
+            Some(1),
+            "at once"
+        );
+        assert_eq!(sent(batcher.add(vec![item("b")], at(10))), None);
+        assert_eq!(sent(batcher.add(vec![item("c")], at(20))), None);
+        assert_eq!(sent(batcher.add(vec![item("d")], at(every))), Some(3));
+        assert_eq!(
+            sent(batcher.add(Vec::new(), at(3 * every))),
+            None,
+            "nothing held"
+        );
+        assert_eq!(
+            sent(batcher.add(vec![item("e")], at(3 * every + 1))),
+            Some(1)
+        );
+        assert_eq!(sent(batcher.add(vec![item("f")], at(3 * every + 2))), None);
+        assert_eq!(sent(batcher.rest()), Some(1), "the rest at the end");
+        assert!(Batcher::default().rest().is_none());
+    }
+
+    /// #660: what the listing sent is taken together, and a listing thread that went away
+    /// without saying how it ended ends the listing (with an error), never leaving it running.
+    #[test]
+    fn a_listing_ends_even_when_its_thread_dies() {
+        let (tx, rx) = flume::unbounded();
+        assert!(tx.send(Listed::Items(vec![item("a")])).is_ok());
+        assert!(tx.send(Listed::Items(vec![item("b")])).is_ok());
+        let (items, done) = gather(rx.recv(), &rx);
+        assert_eq!(items, [item("a"), item("b")]);
+        assert_eq!(done, None, "more to come");
+
+        assert!(tx.send(Listed::Items(vec![item("c")])).is_ok());
+        assert!(tx.send(Listed::Done(Ok(()))).is_ok());
+        let (items, done) = gather(rx.recv(), &rx);
+        assert_eq!(items, [item("c")]);
+        assert_eq!(done, Some(Ok(())));
+
+        assert!(tx.send(Listed::Items(vec![item("d")])).is_ok());
+        drop(tx);
+        let (items, done) = gather(rx.recv(), &rx);
+        assert_eq!(items, [item("d")]);
+        assert_eq!(done, Some(Err(String::new())), "died after sending");
+        let (items, done) = gather(rx.recv(), &rx);
+        assert!(items.is_empty());
+        assert_eq!(done, Some(Err(String::new())), "died before sending");
+    }
 }

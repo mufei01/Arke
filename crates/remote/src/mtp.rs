@@ -69,6 +69,12 @@ pub trait Portable: Send + Sync {
     fn list(&self, device: &str, path: &str) -> RemoteResult<Vec<Object>>;
     /// One item.
     fn stat(&self, device: &str, path: &str) -> RemoteResult<Object>;
+    /// The small picture the device has of a photo or video (a JPEG, as a rule); `None` when it
+    /// has none.
+    fn thumbnail(&self, device: &str, path: &str) -> RemoteResult<Option<Vec<u8>>> {
+        let _ = (device, path);
+        Ok(None)
+    }
     /// Copies the file at `path` into `out`, at most `max` bytes, reporting to `sink`; returns
     /// the bytes copied.
     fn read(
@@ -121,11 +127,7 @@ pub fn device_key(name: &str, pnp_id: &str) -> String {
     }
     let slug = slug.trim_end_matches('-');
     let hash = sha2::Sha256::digest(pnp_id.to_ascii_lowercase().as_bytes());
-    let tail = hash[..3].iter().fold(String::with_capacity(6), |mut s, b| {
-        use std::fmt::Write as _;
-        let _ = write!(s, "{b:02x}");
-        s
-    });
+    let tail = arke_core::format::hex(&hash[..3]);
     if slug.is_empty() {
         format!("device-{tail}")
     } else {

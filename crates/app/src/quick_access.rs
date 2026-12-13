@@ -10,17 +10,53 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use arke_core::path::key;
 use gpui::{App, Global};
 
-use crate::settings::{PinPlace, Settings, SettingsStore};
+use crate::settings::{Settings, SettingsStore};
 use crate::shell::{Place, Shell};
 
 /// Reads are skipped when the last one ended less than this long ago.
 const MIN_GAP: Duration = Duration::from_secs(2);
 
-/// Case-insensitive, separator-normalized form of a path used to compare folders.
-fn key(path: &std::path::Path) -> String {
-    crate::place_names::key(path)
+/// Windows' own folders as last read with the places (Desktop, Downloads, Documents, Pictures,
+/// Music, Videos, where Windows has them), for the Favorites heading's "Add back default
+/// folders" (#1081), whose menu is built without a window's places.
+pub(crate) struct DefaultFolders(Vec<Place>);
+
+impl Global for DefaultFolders {}
+
+/// Notes Windows' own folders among `places`, just read.
+pub(crate) fn note_default_folders(places: &[Place], cx: &mut App) {
+    use crate::shell::{KnownFolder, PlaceKind};
+    let folders: Vec<Place> = places
+        .iter()
+        .filter(|p| matches!(p.kind, PlaceKind::Folder(kf) if kf != KnownFolder::Profile))
+        .cloned()
+        .collect();
+    if folders.is_empty()
+        || cx
+            .try_global::<DefaultFolders>()
+            .is_some_and(|d| d.0 == folders)
+    {
+        return;
+    }
+    cx.set_global(DefaultFolders(folders));
+}
+
+/// The default folders that aren't favorites now, which "Add back default folders" lists: none
+/// with the default tiles, which are those folders.
+pub(crate) fn default_folders_missing(settings: &Settings, cx: &App) -> Vec<Place> {
+    if settings.favorites.is_none() {
+        return Vec::new();
+    }
+    cx.try_global::<DefaultFolders>()
+        .map_or_else(Vec::new, |d| {
+            d.0.iter()
+                .filter(|p| !is_favorite(settings, &p.path, &d.0))
+                .cloned()
+                .collect()
+        })
 }
 
 /// Whether the folder is already a favorite (on the tiles or in the list), ignoring case.
@@ -37,7 +73,9 @@ pub(crate) fn is_favorite(settings: &Settings, path: &std::path::Path, places: &
 /// pinned. Returns whether the settings changed.
 ///
 /// A folder is added when Windows has it pinned, the last sync did not know about it (all of them
-/// on the first sync) and it is not a favorite yet. Nothing is ever removed.
+/// on the first sync) and it is not a favorite yet. It goes to the end of the list under the
+/// tiles, not onto them: a dozen pins from File Explorer filled the tiles with rows of folders the
+/// user never chose for them (#486). Nothing is ever removed.
 pub(crate) fn sync(settings: &mut Settings, windows_pinned: &[PathBuf], places: &[Place]) -> bool {
     // The first sync for someone who already arranged their favorites (upgrading from before
     // the sync): Windows' current pins are only noted, not added all at once; ones pinned later
@@ -58,9 +96,8 @@ pub(crate) fn sync(settings: &mut Settings, windows_pinned: &[PathBuf], places: 
         if seen.contains(&key(path)) || is_favorite(settings, path, places) {
             continue;
         }
-        if settings.pin(path, places) != PinPlace::Already {
-            changed = true;
-        }
+        settings.pinned.push(path.clone());
+        changed = true;
     }
     if settings.quick_access_seen.as_deref() != Some(windows_pinned) {
         settings.quick_access_seen = Some(windows_pinned.to_vec());
@@ -83,6 +120,12 @@ impl Global for State {}
 /// read is running, within [`MIN_GAP`] of the last one, or before the settings file was read.
 pub(crate) fn refresh(shell: &Arc<dyn Shell>, places: Vec<Place>, cx: &mut App) {
     if !SettingsStore::global(cx).read(cx).loaded {
+        return;
+    }
+    // Before the places are read the default tiles (Desktop, Downloads...) aren't known, and
+    // Windows' pins of them would be listed again under their tiles. The read that follows the
+    // places (`explorer/events.rs`) does it.
+    if places.is_empty() {
         return;
     }
     let state = cx.default_global::<State>();
@@ -120,84 +163,6 @@ pub(crate) fn refresh(shell: &Arc<dyn Shell>, places: Vec<Place>, cx: &mut App) 
     .detach();
 }
 
-/// Reads the folders pinned to Quick Access (`System.Home.IsPinned`) from the Quick Access shell
-/// folder. `None` if it cannot be read; an item whose pin state is unknown is skipped. Needs a
-/// background thread.
-#[cfg(windows)]
-pub(crate) fn read_windows_pins() -> Option<Vec<PathBuf>> {
-    use windows::Win32::Foundation::PROPERTYKEY;
-    use windows::Win32::System::Com::CoTaskMemFree;
-    use windows::Win32::System::SystemServices::{SFGAO_FOLDER, SFGAO_STREAM};
-    use windows::Win32::UI::Shell::PropertiesSystem::PSGetPropertyKeyFromName;
-    use windows::Win32::UI::Shell::{
-        BHID_EnumItems, IEnumShellItems, IShellItem, IShellItem2, SHCreateItemFromParsingName,
-        SIGDN_FILESYSPATH,
-    };
-    use windows::core::{Interface, w};
-
-    let _com = crate::win_fileops::Com::init().ok()?;
-    // SAFETY: COM is initialized on this thread; interfaces are freshly obtained here and the
-    // strings Windows returns are copied before being freed.
-    unsafe {
-        let mut pinned_key = PROPERTYKEY::default();
-        if let Err(e) = PSGetPropertyKeyFromName(w!("System.Home.IsPinned"), &raw mut pinned_key) {
-            log::debug!("no System.Home.IsPinned property: {e:?}");
-            return None;
-        }
-        let home: IShellItem =
-            SHCreateItemFromParsingName(w!("shell:::{679f85cb-0220-4080-b29b-5540cc05aab6}"), None)
-                .ok()?;
-        let items = home
-            .BindToHandler::<_, IEnumShellItems>(None, &BHID_EnumItems)
-            .ok()?;
-        let mut found = Vec::new();
-        let mut checked = 0usize;
-        let mut known = 0usize;
-        loop {
-            let mut slot = [None];
-            let mut fetched = 0u32;
-            if items.Next(&mut slot, Some(&raw mut fetched)).is_err() || fetched == 0 {
-                break;
-            }
-            let Some(item) = slot[0].take() else {
-                break;
-            };
-            checked += 1;
-            // Only file system folders (not Zip files, which also report as folders).
-            let Ok(attrs) = item.GetAttributes(SFGAO_FOLDER | SFGAO_STREAM) else {
-                continue;
-            };
-            if attrs.0 & SFGAO_FOLDER.0 == 0 || attrs.0 & SFGAO_STREAM.0 != 0 {
-                continue;
-            }
-            let Ok(details) = item.cast::<IShellItem2>() else {
-                continue;
-            };
-            let Ok(is_pinned) = details.GetBool(std::ptr::from_ref(&pinned_key)) else {
-                continue;
-            };
-            known += 1;
-            if !is_pinned.as_bool() {
-                continue;
-            }
-            let Ok(name) = item.GetDisplayName(SIGDN_FILESYSPATH) else {
-                continue;
-            };
-            let path = name.to_string().ok();
-            CoTaskMemFree(Some(name.0 as *const _));
-            if let Some(path) = path.filter(|p| !p.is_empty()) {
-                found.push(PathBuf::from(path));
-            }
-        }
-        // Items were there but none could tell whether it is pinned: the property is not
-        // available here, so this is not "nothing is pinned".
-        if checked > 0 && known == 0 && found.is_empty() {
-            return None;
-        }
-        Some(found)
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -222,12 +187,13 @@ mod tests {
         .collect()
     }
 
+    /// What Arke lacks comes in, into the list under the tiles, which stay as they were (#486).
     #[test]
     fn first_sync_imports_what_arke_lacks() {
         let mut st = Settings::default();
         assert!(sync(&mut st, &[p("a"), p("b")], &places()));
-        let tiles = st.tiles(&places());
-        assert!(tiles.contains(&p("a")) && tiles.contains(&p("b")));
+        assert_eq!(st.pinned, vec![p("a"), p("b")]);
+        assert_eq!(st.favorites, None, "the default tiles stay the defaults");
         assert_eq!(st.quick_access_seen, Some(vec![p("a"), p("b")]));
     }
 
@@ -297,7 +263,7 @@ mod tests {
     }
 
     #[test]
-    fn full_tiles_send_it_to_the_list() {
+    fn it_goes_to_the_list_with_full_tiles_too() {
         let mut st = Settings {
             favorites: Some((0..FAVORITES_MAX).map(|i| p(&format!("t{i}"))).collect()),
             // Synced before, with nothing pinned in Windows then: "extra" is new.

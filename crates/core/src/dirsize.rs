@@ -268,15 +268,16 @@ pub struct Space {
 impl Space {
     /// The `n` biggest folders directly inside, biggest first; empty ones are left out.
     pub fn largest(&self, n: usize) -> Vec<(PathBuf, u64)> {
-        let mut all: Vec<(PathBuf, u64)> = self
+        // Sorted by reference: a folder with thousands of subfolders is asked about on every
+        // frame, and only the `n` that stay are copied.
+        let mut all: Vec<&(PathBuf, u64)> = self
             .children
             .iter()
             .filter(|(_, bytes)| *bytes > 0)
-            .cloned()
             .collect();
         all.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
         all.truncate(n);
-        all
+        all.into_iter().cloned().collect()
     }
 }
 
@@ -373,16 +374,85 @@ pub fn usage(
         state: parking_lot::Mutex::new(WalkState {
             space,
             todo,
+            groups: Vec::new(),
             busy: 0,
             walkers: WALKERS,
         }),
         work: parking_lot::Condvar::new(),
         finished: parking_lot::Condvar::new(),
     };
+    run_walkers(fs, cluster, cancel, &walk, |s| s.space.clone(), progress);
+    if cancel.load(Ordering::Relaxed) {
+        return None;
+    }
+    Some(walk.state.into_inner().space)
+}
+
+/// Walks everything below each of the folders `roots` at once, with the same [`WALKERS`] threads
+/// as [`usage`] (one pass, so they stay busy across folders), and counts it. Each root names the
+/// group (below `groups`) its totals go to; the root folders themselves are not counted, as
+/// [`usage`] doesn't count its root. `progress` is called now and then with every group's total
+/// so far (on the calling thread). `None` when cancelled. A root that can't be read, or a
+/// folder below it, makes its group `partial`. No thread starts when there are no roots.
+pub fn usage_of_many(
+    fs: &dyn Fs,
+    roots: Vec<(PathBuf, usize)>,
+    groups: usize,
+    cluster: u64,
+    cancel: &AtomicBool,
+    progress: &mut dyn FnMut(&[Usage]),
+) -> Option<Vec<Usage>> {
+    if roots.is_empty() {
+        return if cancel.load(Ordering::Relaxed) {
+            None
+        } else {
+            Some(vec![Usage::default(); groups])
+        };
+    }
+    crate::fs::debug_assert_not_ui_thread("usage_of_many", &roots[0].0);
+    let walk = Walk {
+        state: parking_lot::Mutex::new(WalkState {
+            space: Space {
+                usage: Usage::default(),
+                // The walkers add each group's bytes here, which nobody reads.
+                children: vec![(PathBuf::new(), 0); groups],
+            },
+            todo: roots,
+            groups: vec![Usage::default(); groups],
+            busy: 0,
+            walkers: WALKERS,
+        }),
+        work: parking_lot::Condvar::new(),
+        finished: parking_lot::Condvar::new(),
+    };
+    run_walkers(
+        fs,
+        cluster,
+        cancel,
+        &walk,
+        |s| s.groups.clone(),
+        &mut |groups: &Vec<Usage>| progress(groups),
+    );
+    if cancel.load(Ordering::Relaxed) {
+        return None;
+    }
+    Some(walk.state.into_inner().groups)
+}
+
+/// Runs [`WALKERS`] threads on `walk` until it is done, cancelled or they are all gone, calling
+/// `report` every [`PROGRESS_TICK`] with what `snapshot` takes from the shared state.
+fn run_walkers<T>(
+    fs: &dyn Fs,
+    cluster: u64,
+    cancel: &AtomicBool,
+    walk: &Walk,
+    snapshot: impl Fn(&WalkState) -> T,
+    report: &mut dyn FnMut(&T),
+) {
     std::thread::scope(|scope| {
         let mut walkers = Vec::with_capacity(WALKERS);
         for _ in 0..WALKERS {
-            walkers.push(scope.spawn(|| walker(fs, cluster, cancel, &walk)));
+            walkers.push(scope.spawn(|| walker(fs, cluster, cancel, walk)));
         }
         let mut state = walk.state.lock();
         while !(cancel.load(Ordering::Relaxed)
@@ -390,14 +460,20 @@ pub fn usage(
             || state.walkers == 0)
         {
             walk.finished.wait_for(&mut state, PROGRESS_TICK);
-            let snapshot = state.space.clone();
+            let shot = snapshot(&state);
             drop(state);
-            progress(&snapshot);
+            report(&shot);
             state = walk.state.lock();
         }
         // No walker left with folders still to list (each one panicked): those weren't counted.
         if !state.todo.is_empty() {
             state.space.usage.partial = true;
+            let st = &mut *state;
+            for (_, group) in &st.todo {
+                if let Some(g) = st.groups.get_mut(*group) {
+                    g.partial = true;
+                }
+            }
         }
         drop(state);
         walk.work.notify_all();
@@ -409,10 +485,6 @@ pub fn usage(
             }
         }
     });
-    if cancel.load(Ordering::Relaxed) {
-        return None;
-    }
-    Some(walk.state.into_inner().space)
 }
 
 /// What [`usage`]'s walkers share.
@@ -428,6 +500,9 @@ struct WalkState {
     space: Space,
     /// Folders still to list, each with the child of the root it is in.
     todo: Vec<(PathBuf, usize)>,
+    /// With [`usage_of_many`]: each group's totals, by the number `todo` names it with. Empty
+    /// for [`usage`].
+    groups: Vec<Usage>,
     /// Folders being listed right now.
     busy: usize,
     /// Walkers still running.
@@ -441,6 +516,8 @@ struct Leaving<'a> {
     walk: &'a Walk,
     /// Between taking a folder and adding what was in it.
     listing: bool,
+    /// The child (group) of the folder being listed.
+    child: usize,
 }
 
 impl Drop for Leaving<'_> {
@@ -449,6 +526,10 @@ impl Drop for Leaving<'_> {
         if self.listing {
             state.busy -= 1;
             state.space.usage.partial = true;
+            let child = self.child;
+            if let Some(g) = state.groups.get_mut(child) {
+                g.partial = true;
+            }
         }
         state.walkers -= 1;
         drop(state);
@@ -459,7 +540,7 @@ impl Drop for Leaving<'_> {
 
 /// One of [`usage`]'s threads: lists folders until there are none left (and none being listed
 /// that could add more), adding what it finds to the shared totals.
-#[allow(
+#[expect(
     clippy::significant_drop_tightening,
     reason = "the lock is taken back after each folder; waiting releases it"
 )]
@@ -467,6 +548,7 @@ fn walker(fs: &dyn Fs, cluster: u64, cancel: &AtomicBool, walk: &Walk) {
     let mut leaving = Leaving {
         walk,
         listing: false,
+        child: 0,
     };
     let mut state = walk.state.lock();
     loop {
@@ -482,6 +564,7 @@ fn walker(fs: &dyn Fs, cluster: u64, cancel: &AtomicBool, walk: &Walk) {
         };
         state.busy += 1;
         leaving.listing = true;
+        leaving.child = child;
         drop(state);
         let mut usage = Usage::default();
         let mut bytes = 0;
@@ -510,6 +593,9 @@ fn walker(fs: &dyn Fs, cluster: u64, cancel: &AtomicBool, walk: &Walk) {
         state = walk.state.lock();
         state.space.usage += usage;
         state.space.children[child].1 += bytes;
+        if let Some(g) = state.groups.get_mut(child) {
+            *g += usage;
+        }
         let more = !found.is_empty();
         state.todo.extend(found);
         state.busy -= 1;
@@ -611,15 +697,16 @@ pub fn listed_to_end(err: &std::io::Error) -> bool {
 ///
 /// The listing is the search index's, which doesn't go into some folders
 /// ([`crate::index::descends_into`]: hidden system folders such as `C:\Windows\Installer`, the
-/// recycle bin): those are walked with `fs` afterwards (a few small folders). `Unsupported` when
-/// `dir` is one of them or inside one: walk it instead. Both after the whole listing
-/// ([`listed_to_end`]).
+/// recycle bin): those are walked with `fs` afterwards (a few small folders). Cloud placeholder
+/// folders are walked the same way, as [`usage`] counts them, though the listing has their
+/// items ([`crate::index::lists_into`]). `Unsupported` when `dir` is one of them or inside one:
+/// walk it instead. Both after the whole listing ([`listed_to_end`]).
 ///
 /// The service lists other people's profile folders (`profiles`) without their contents: those
 /// below `dir` are walked too, so what the user can read counts (`C:\Users\Default`) and the rest
 /// makes the count `partial`, as a walk would. `PermissionDenied` at once when `dir` is in one
 /// of them: walk it instead.
-#[allow(
+#[expect(
     clippy::too_many_lines,
     reason = "one pass over the streamed listing, its state shared by the steps"
 )]
@@ -724,6 +811,12 @@ pub fn usage_from_listing(
                             unlisted.push((ix, here_slot));
                         }
                     }
+                    if !descends {
+                        // Walked afterwards: what the listing has inside it (a cloud placeholder
+                        // folder's items) isn't counted twice.
+                        here_slot = OUT;
+                        here_level = OFF;
+                    }
                     dirs.insert(ix, (item.parent, item.name));
                 } else {
                     count_file(&mut space.usage, &item.to_entry(), cluster);
@@ -820,6 +913,7 @@ mod tests {
     /// categories, space on disk, folders, each folder inside, for the drive and a folder on it,
     /// whatever the letter case; links don't count, nor does anything outside the folder.
     #[test]
+    #[cfg_attr(not(windows), ignore = "written with Windows paths")]
     fn usage_from_the_file_table_matches_a_walk() {
         use crate::journal::{FakeJournal, LISTED_ROOT, Listed};
         let item = |parent: u32, name: &str, dir: bool, size: u64| Listed {
@@ -920,10 +1014,43 @@ mod tests {
         assert!(!listed_to_end(&stopped));
     }
 
+    /// The file table listing has what is in a cloud placeholder folder (OneDrive), which is
+    /// still walked as before: nothing in it is counted twice, and the count matches a walk
+    /// (#827).
+    #[test]
+    #[cfg_attr(not(windows), ignore = "written with Windows paths")]
+    fn cloud_folders_in_the_file_table_count_once() {
+        use crate::journal::FakeJournal;
+        const CLOUD_DIR: u32 = 0x10 | 0x400 | 0x40_0000;
+        let online_only =
+            |name: &str, size| Entry::new(name, EntryKind::File, size, None, 0x400 | 0x40_0000);
+        let cloud_dir = |name: &str| Entry::new(name, EntryKind::Dir, 0, None, CLOUD_DIR);
+        let fs = FakeFs::new();
+        fs.insert_dir(r"C:\", vec![dir("w")]);
+        fs.insert_dir(r"C:\w", vec![file("a.txt", 10), cloud_dir("OneDrive")]);
+        fs.insert_dir(
+            r"C:\w\OneDrive",
+            vec![online_only("doc.docx", 5000), cloud_dir("sub")],
+        );
+        fs.insert_dir(r"C:\w\OneDrive\sub", vec![file("deep.txt", 7)]);
+        let journal = FakeJournal::new(1);
+        journal.set_listing_from(&*fs, r"C:\");
+        let cancel = AtomicBool::new(false);
+        let walked = usage(&*fs, Path::new(r"C:\w"), 4096, &cancel, &mut |_| {}).unwrap();
+        let listed =
+            usage_from_listing(&*journal, &*fs, Path::new(r"C:\w"), 4096, None, &cancel).unwrap();
+        assert_eq!(listed, walked);
+        assert_eq!(
+            (listed.usage.bytes, listed.usage.folders),
+            (10 + 5000 + 7, 2)
+        );
+    }
+
     /// The service lists other people's profile folders without contents (`Default` too): a
     /// count of the profiles folder or the drive walks them, so what can be read counts and the
     /// rest makes it "at least"; a count inside one is left to a walk. Any letter case.
     #[test]
+    #[cfg_attr(not(windows), ignore = "written with Windows paths")]
     fn hidden_profiles_are_walked_from_the_file_table() {
         use crate::journal::{FakeJournal, LISTED_ROOT, Listed};
         let item = |parent: u32, name: &str, dir: bool, size: u64| Listed {
@@ -1001,9 +1128,109 @@ mod tests {
         assert_eq!(profiles.way_down(Path::new(r"D:\")), None);
     }
 
+    /// Several roots in one pass count the same as walking each one alone, each into its own
+    /// group; an unreadable root makes only its group partial; no roots start nothing.
+    #[test]
+    #[cfg_attr(not(windows), ignore = "written with Windows paths")]
+    fn usage_of_many_matches_walking_each_root() {
+        let fs = FakeFs::new();
+        fs.insert_dir(r"C:\a", vec![file("a.mp4", 5000), dir("x")]);
+        fs.insert_dir(r"C:\a\x", vec![file("y.txt", 7), dir("z")]);
+        fs.insert_dir(r"C:\a\x\z", vec![file("deep.rs", 11)]);
+        fs.insert_dir(r"C:\b", vec![file("b.pdf", 300)]);
+        // C:\gone can't be listed.
+        let cancel = AtomicBool::new(false);
+        let cluster = 4096;
+        let roots = vec![
+            (PathBuf::from(r"C:\a"), 0),
+            (PathBuf::from(r"C:\b"), 1),
+            (PathBuf::from(r"C:\gone"), 2),
+            (PathBuf::from(r"C:\a\x"), 0),
+        ];
+        let many = usage_of_many(&*fs, roots, 3, cluster, &cancel, &mut |_| {}).unwrap();
+        let alone = |path: &str| {
+            usage(&*fs, Path::new(path), cluster, &cancel, &mut |_| {})
+                .unwrap()
+                .usage
+        };
+        let mut first = alone(r"C:\a");
+        first += alone(r"C:\a\x");
+        assert_eq!(many[0], first);
+        assert_eq!(many[1], alone(r"C:\b"));
+        assert_eq!(many[2], alone(r"C:\gone"));
+        assert!(many[2].partial && !many[0].partial && !many[1].partial);
+        let none = usage_of_many(&*fs, Vec::new(), 2, 0, &cancel, &mut |_| {
+            panic!("no report")
+        });
+        assert_eq!(none, Some(vec![Usage::default(); 2]));
+    }
+
+    /// The pass reports what is counted so far while it runs, never more than the end result.
+    #[test]
+    #[cfg_attr(not(windows), ignore = "written with Windows paths")]
+    fn usage_of_many_reports_progress() {
+        let fs = FakeFs::new();
+        fs.insert_dir(r"C:\a", vec![file("f", 10), dir("slow")]);
+        fs.insert_dir(r"C:\a\slow", vec![file("g", 5)]);
+        fs.set_delay(r"C:\a\slow", std::time::Duration::from_millis(350));
+        let cancel = AtomicBool::new(false);
+        let mut seen: Vec<u64> = Vec::new();
+        let done = usage_of_many(
+            &*fs,
+            vec![(PathBuf::from(r"C:\a"), 0)],
+            1,
+            0,
+            &cancel,
+            &mut |groups| seen.push(groups[0].bytes),
+        )
+        .unwrap();
+        assert_eq!(done[0].bytes, 15);
+        assert!(seen.len() >= 2, "reported while walking: {seen:?}");
+        assert!(seen.iter().all(|b| *b <= 15));
+    }
+
+    /// Cancelling stops the pass: `None`, well before all the folders are listed.
+    #[test]
+    fn usage_of_many_stops_when_cancelled() {
+        let fs = FakeFs::new();
+        let names: Vec<String> = (0..40).map(|i| format!("d{i}")).collect();
+        fs.insert_dir(r"C:\a", names.iter().map(|n| dir(n.as_str())).collect());
+        for name in &names {
+            let path = Path::new(r"C:\a").join(name);
+            fs.set_delay(path.clone(), std::time::Duration::from_millis(100));
+            fs.insert_dir(path, vec![file("f", 1)]);
+        }
+        let cancel = AtomicBool::new(false);
+        let started = std::time::Instant::now();
+        let result = usage_of_many(
+            &*fs,
+            vec![(PathBuf::from(r"C:\a"), 0)],
+            1,
+            0,
+            &cancel,
+            &mut |_| cancel.store(true, Ordering::Relaxed),
+        );
+        assert_eq!(result, None);
+        // All 40 would take 40 * 100 ms / WALKERS = 1 s.
+        assert!(started.elapsed() < std::time::Duration::from_millis(800));
+        assert!(fs.read_dir_calls() < 41);
+        let before = fs.read_dir_calls();
+        let again = usage_of_many(
+            &*fs,
+            vec![(PathBuf::from(r"C:\a"), 0)],
+            1,
+            0,
+            &cancel,
+            &mut |_| {},
+        );
+        assert_eq!(again, None, "already cancelled");
+        assert!(fs.read_dir_calls() <= before + WALKERS);
+    }
+
     /// A walker that panics (a bug, a driver's) doesn't hang the count nor take it down: what
     /// it was listing counts as unread, the rest is counted; even when every walker panics.
     #[test]
+    #[cfg_attr(not(windows), ignore = "written with Windows paths")]
     fn a_panicking_walker_leaves_a_partial_count() {
         let fs = FakeFs::new();
         fs.insert_dir(r"C:\q", vec![dir("bad"), dir("good")]);
@@ -1023,6 +1250,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(not(windows), ignore = "written with Windows paths")]
     fn usage_counts_files_folders_and_space_on_disk() {
         let fs = FakeFs::new();
         let placeholder = 0x40_0000;
@@ -1081,6 +1309,7 @@ mod tests {
     /// below each (files directly in the root belong to none of them); the walk reports as it
     /// goes.
     #[test]
+    #[cfg_attr(not(windows), ignore = "written with Windows paths")]
     fn space_splits_by_category_and_by_folder() {
         let fs = FakeFs::new();
         fs.insert_dir(
@@ -1151,6 +1380,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(not(windows), ignore = "written with Windows paths")]
     fn sums_nested_files_and_skips_links() {
         let fs = FakeFs::new();
         fs.insert_dir(r"C:\s", vec![dir("a"), file("top.txt", 10)]);
@@ -1171,6 +1401,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(not(windows), ignore = "written with Windows paths")]
     fn tree_walk_reports_subfolders_on_the_way() {
         let fs = FakeFs::new();
         let at = |s| Some(SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(s));
@@ -1219,10 +1450,10 @@ mod tests {
     fn real_fs_walk_matches_listing() {
         let tmp_dir = tempfile::tempdir().unwrap();
         let root = tmp_dir.path().to_path_buf();
-        std::fs::create_dir_all(root.join(r"a\b")).unwrap();
+        std::fs::create_dir_all(root.join("a/b")).unwrap();
         std::fs::write(root.join("one"), [0u8; 10]).unwrap();
-        std::fs::write(root.join(r"a\two"), [0u8; 200]).unwrap();
-        std::fs::write(root.join(r"a\b\three"), [0u8; 3000]).unwrap();
+        std::fs::write(root.join("a/two"), [0u8; 200]).unwrap();
+        std::fs::write(root.join("a/b/three"), [0u8; 3000]).unwrap();
         let cancel = AtomicBool::new(false);
         let real = crate::fs::RealFs;
         let size = dir_size(&real, &root, &cancel).unwrap();

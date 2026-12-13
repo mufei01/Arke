@@ -48,10 +48,13 @@
 //! above, used when the pipe isn't there (the program isn't running), so that it gets started.
 //! Paths can't contain `|`, so nothing in a path can be taken for it. Without a fallback, a missing
 //! pipe is an error like a command that doesn't start, and Arke shows its own Quick Look.
+//!
+//! A second setting, the message on selection change (empty: off), is written to the same pipe
+//! while the preview is believed open and the selection moves to another item: a line with the
+//! same `{file}` and `{sid}`, ended with CR LF. It never starts the program.
 
 use std::ffi::{OsStr, OsString};
 use std::io::{self, Write as _};
-use std::os::windows::ffi::{OsStrExt as _, OsStringExt as _};
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -311,7 +314,7 @@ fn starts_with_pipe(line: &str) -> bool {
 /// The current user's SID as text; read once.
 fn current_sid() -> Option<&'static str> {
     static SID: OnceLock<Option<String>> = OnceLock::new();
-    SID.get_or_init(arke_indexd::sec::current_user_sid)
+    SID.get_or_init(crate::platform::sys::current_user_sid)
         .as_deref()
 }
 
@@ -393,22 +396,45 @@ impl PipeLine {
     }
 
     /// The pipe's name and the line to write to it for `item`: the message and a CR LF.
+    #[cfg(test)]
     fn render(&self, item: &Path, sid: Option<&str>) -> Result<(String, String), TemplateError> {
+        self.render_with(&self.message, item, sid)
+    }
+
+    /// [`Self::render`] with another message for the same pipe.
+    fn render_with(
+        &self,
+        message: &[Piece],
+        item: &Path,
+        sid: Option<&str>,
+    ) -> Result<(String, String), TemplateError> {
         let paths = Paths {
             file: Some(item),
             sid,
             ..Paths::default()
         };
         let name = plain(&self.name, &paths)?;
-        let mut line = plain(&self.message, &paths)?;
+        let mut line = plain(message, &paths)?;
         line.push_str("\r\n");
         Ok((name, line))
     }
 
     /// Writes the line for `item` to the pipe. Background thread.
     fn write(&self, shell: &dyn Shell, item: &Path) -> Result<(), ShellError> {
-        let sid = self.needs_sid().then(current_sid).flatten();
-        let (name, line) = self.render(item, sid)?;
+        self.write_with(shell, &self.message, item)
+    }
+
+    /// [`Self::write`] with another message for the same pipe. Background thread.
+    fn write_with(
+        &self,
+        shell: &dyn Shell,
+        message: &[Piece],
+        item: &Path,
+    ) -> Result<(), ShellError> {
+        let sid = (self.needs_sid() || message.contains(&Piece::Sid))
+            .then(current_sid)
+            .flatten();
+        let (name, line) = self.render_with(message, item, sid)?;
         shell.write_pipe(&name, &line)
     }
 }
@@ -473,9 +499,30 @@ impl Preview {
             None => Err(io::Error::from(io::ErrorKind::NotFound).into()),
         }
     }
+
+    /// Tells the running preview that the selection moved to `item`: writes `message` (a line
+    /// with `{file}` and `{sid}`, as in the pipe form) to the setting's pipe. Never starts
+    /// anything; a setting without a pipe, or a pipe that isn't there, is an error. Background
+    /// thread.
+    pub(crate) fn switch(
+        &self,
+        shell: &dyn Shell,
+        message: &str,
+        item: &Path,
+    ) -> Result<(), ShellError> {
+        let Some(pipe) = &self.pipe else {
+            return Err(io::Error::from(io::ErrorKind::NotFound).into());
+        };
+        let message = template(message.trim(), Use::Preview)?;
+        pipe.write_with(shell, &message, item)
+    }
 }
 
 /// A command line for `program` with `args`, as the setting stores it.
+#[cfg_attr(
+    all(not(windows), not(test)),
+    expect(dead_code, reason = "only the Windows settings migration writes one")
+)]
 pub(crate) fn command_line(program: &Path, args: &str) -> String {
     format!("\"{}\" {args}", program.display())
 }
@@ -569,19 +616,19 @@ fn quote(path: &Path) -> Result<OsString, TemplateError> {
     const QUOTE: u16 = 0x22;
     const BACKSLASH: u16 = 0x5C;
     const COLON: u16 = 0x3A;
-    let mut wide: Vec<u16> = path.as_os_str().encode_wide().collect();
+    let mut wide: Vec<u16> = crate::platform::sys::os_str_to_wide(path.as_os_str());
     if wide.contains(&QUOTE) {
         return Err(TemplateError::Quote(path.display().to_string()));
     }
     // `D:\` (and `\\?\D:\`): no spaces in it, and a quote after its backslash would be escaped.
     if wide.ends_with(&[COLON, BACKSLASH]) {
-        return Ok(OsString::from_wide(&wide));
+        return Ok(crate::platform::sys::os_string_from_wide(&wide));
     }
     while wide.len() > 1 && wide.last() == Some(&BACKSLASH) {
         wide.pop();
     }
     let mut out = OsString::from("\"");
-    out.push(OsString::from_wide(&wide));
+    out.push(crate::platform::sys::os_string_from_wide(&wide));
     out.push("\"");
     Ok(out)
 }
@@ -739,7 +786,7 @@ mod tests {
 
     #[test]
     fn names_that_are_not_unicode_come_through_unchanged() {
-        let odd = PathBuf::from(OsString::from_wide(&[
+        let odd = PathBuf::from(crate::platform::sys::os_string_from_wide(&[
             u16::from(b'C'),
             u16::from(b':'),
             u16::from(b'\\'),
@@ -748,10 +795,10 @@ mod tests {
         let got = preview("v.exe {file}").preview_args(&odd).unwrap();
         let want: Vec<u16> = [u16::from(b'"')]
             .into_iter()
-            .chain(odd.as_os_str().encode_wide())
+            .chain(crate::platform::sys::os_str_to_wide(odd.as_os_str()))
             .chain([u16::from(b'"')])
             .collect();
-        assert_eq!(got.encode_wide().collect::<Vec<_>>(), want);
+        assert_eq!(crate::platform::sys::os_str_to_wide(&got), want);
     }
 
     #[test]
@@ -938,7 +985,15 @@ mod tests {
             pipe.render(Path::new(r"D:\"), None),
             Err(TemplateError::NoSid)
         );
-        let odd = PathBuf::from(OsString::from_wide(&[u16::from(b'C'), 0xD800]));
+        // A lone surrogate on Windows, a byte that isn't UTF-8 elsewhere.
+        #[cfg(windows)]
+        let odd = PathBuf::from(crate::platform::sys::os_string_from_wide(&[
+            u16::from(b'C'),
+            0xD800,
+        ]));
+        #[cfg(not(windows))]
+        let odd =
+            PathBuf::from(<std::ffi::OsStr as std::os::unix::ffi::OsStrExt>::from_bytes(b"C\xFF"));
         let plain = look(r"pipe:\\.\pipe\x {file}").pipe.expect("a pipe");
         assert!(matches!(
             plain.render(&odd, None),

@@ -9,10 +9,8 @@
 // Tests may unwrap / panic.
 #![cfg_attr(
     test,
-    allow(
+    expect(
         clippy::unwrap_used,
-        clippy::expect_used,
-        clippy::unwrap_in_result,
         clippy::panic,
         reason = "a failing test should stop right there"
     )
@@ -30,7 +28,9 @@ pub mod known_hosts;
 #[cfg(test)]
 mod live_tests;
 pub mod mtp;
+pub mod redirect;
 pub mod routing;
+mod rsa_key;
 mod sftp;
 #[cfg(any(test, feature = "test-support"))]
 pub mod testing;

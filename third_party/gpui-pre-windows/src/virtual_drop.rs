@@ -8,7 +8,14 @@
 //! taken with [`take_dropped_data_object`]. A data object that also lists files on disk is
 //! dropped as those files, as before.
 //!
-//! When a drag offers neither, its formats are logged, so a report says what the source offered.
+//! A source that lists files but names none (an archive manager that extracts straight into the
+//! folder it is dropped on, Bandizip's "fast drag and drop", #553) works only through the drop
+//! target of the folder in the shell, which runs the folder's drag-and-drop handlers as File
+//! Explorer does. Such a drop lists the marker [`SHELL_DROP_ROOT`], and its data object can be
+//! taken the same way, to hand on to that drop target.
+//!
+//! When a drag offers none of these, its formats are logged, so a report says what the source
+//! offered.
 
 use std::{
     cell::RefCell,
@@ -37,13 +44,22 @@ thread_local! {
     static DROPPED: RefCell<Option<IDataObject>> = const { RefCell::new(None) };
 }
 
+/// The one path a drop for the shell's drop target lists (see the module docs).
+pub const SHELL_DROP_ROOT: &str = r"\\?\shell-drop";
+
 /// Whether these dropped paths are a drop of virtual files (see the module docs).
 pub fn is_virtual_drop(paths: &[PathBuf]) -> bool {
     matches!(paths, [only] if only.as_path() == Path::new(VIRTUAL_DROP_ROOT))
 }
 
-/// The data object of a drop of virtual files, while that drop is being dispatched (inside the
-/// `on_drop` handler, on the thread that received it). `None` afterwards or once taken.
+/// Whether these dropped paths are a drop for the shell's drop target (see the module docs).
+pub fn is_shell_drop(paths: &[PathBuf]) -> bool {
+    matches!(paths, [only] if only.as_path() == Path::new(SHELL_DROP_ROOT))
+}
+
+/// The data object of a drop of virtual files or for the shell, while that drop is being
+/// dispatched (inside the `on_drop` handler, on the thread that received it). `None` afterwards
+/// or once taken.
 pub fn take_dropped_data_object() -> Option<IDataObject> {
     DROPPED.with(|dropped| dropped.borrow_mut().take())
 }
@@ -91,12 +107,12 @@ pub(crate) fn offers_virtual_files(data: &IDataObject) -> bool {
     })
 }
 
-/// Logs the formats `data` offers (a drag nothing here can take).
-pub(crate) fn log_formats(data: &IDataObject) {
+/// The formats `data` offers, by name, at most 64 (for a log line).
+fn format_names(data: &IDataObject) -> Vec<String> {
     // SAFETY: enumerating is read-only; each FORMATETC's target device is freed as documented.
-    let formats = unsafe {
+    unsafe {
         let Ok(list) = data.EnumFormatEtc(DATADIR_GET.0 as u32) else {
-            return;
+            return Vec::new();
         };
         let mut formats = Vec::new();
         loop {
@@ -114,7 +130,7 @@ pub(crate) fn log_formats(data: &IDataObject) {
             let name = if len > 0 {
                 String::from_utf16_lossy(&name[..len as usize])
             } else {
-                format.cfFormat.to_string()
+                standard_format_name(format.cfFormat)
             };
             formats.push(format!("{name} (tymed {})", format.tymed));
             if formats.len() >= 64 {
@@ -122,6 +138,78 @@ pub(crate) fn log_formats(data: &IDataObject) {
             }
         }
         formats
-    };
-    log::info!("drag offers no files; formats: {}", formats.join(", "));
+    }
+}
+
+/// The name of a predefined clipboard format, which `GetClipboardFormatNameW` doesn't know.
+fn standard_format_name(format: u16) -> String {
+    match format {
+        1 => "CF_TEXT".to_owned(),
+        2 => "CF_BITMAP".to_owned(),
+        8 => "CF_DIB".to_owned(),
+        13 => "CF_UNICODETEXT".to_owned(),
+        15 => "CF_HDROP".to_owned(),
+        16 => "CF_LOCALE".to_owned(),
+        17 => "CF_DIBV5".to_owned(),
+        other => other.to_string(),
+    }
+}
+
+/// Logs the formats `data` offers (a drag nothing here can take).
+pub(crate) fn log_formats(data: &IDataObject) {
+    log::info!(
+        "drag offers no files; formats: {}",
+        format_names(data).join(", ")
+    );
+}
+
+/// What a drop takes from a data object, for the log: `paths` is what the drop lists.
+fn describe_choice(offers_virtual: bool, paths: &[PathBuf]) -> String {
+    if is_virtual_drop(paths) {
+        "virtual files (FileGroupDescriptor + FileContents)".to_owned()
+    } else if is_shell_drop(paths) {
+        "CF_HDROP naming no files: handed to the folder's shell drop target".to_owned()
+    } else if offers_virtual {
+        format!(
+            "CF_HDROP, {} path(s); virtual files are offered too and left unused",
+            paths.len()
+        )
+    } else {
+        format!("CF_HDROP, {} path(s)", paths.len())
+    }
+}
+
+/// Logs the formats a drop offers and which of them it takes, so a report says what the source
+/// handed over (a source can offer real files and virtual ones at once, and the two end up with
+/// different attributes).
+pub(crate) fn log_drop(data: &IDataObject, paths: &[PathBuf]) {
+    log::info!(
+        "drop offers: {}; taking: {}",
+        format_names(data).join(", "),
+        describe_choice(offers_virtual_files(data), paths)
+    );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn describes_which_format_a_drop_takes() {
+        let marker = [PathBuf::from(VIRTUAL_DROP_ROOT)];
+        let files = [PathBuf::from(r"C:\a.txt"), PathBuf::from(r"C:\b.txt")];
+        assert!(describe_choice(true, &marker).starts_with("virtual files"));
+        assert_eq!(describe_choice(false, &files), "CF_HDROP, 2 path(s)");
+        assert!(describe_choice(true, &files).contains("left unused"));
+        let shell = [PathBuf::from(SHELL_DROP_ROOT)];
+        assert!(describe_choice(false, &shell).contains("shell drop target"));
+        assert!(is_shell_drop(&shell) && !is_virtual_drop(&shell));
+        assert!(!is_shell_drop(&marker) && !is_shell_drop(&files));
+    }
+
+    #[test]
+    fn names_the_predefined_formats() {
+        assert_eq!(standard_format_name(15), "CF_HDROP");
+        assert_eq!(standard_format_name(999), "999");
+    }
 }

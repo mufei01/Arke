@@ -5,7 +5,7 @@
 ; `cargo xtask build` runs this when Inno Setup is installed. It installs for the current user by
 ; default (%LOCALAPPDATA%\Programs\Arke, no administrator approval); the first dialog also offers
 ; "all users" (Program Files). Besides the files it only writes the uninstall entry Windows lists
-; under Settings > Apps.
+; under Settings > Apps, and for all users Arke's COM class (see [Registry]).
 ;
 ; Arke's own updater runs a newer setup with /VERYSILENT /SUPPRESSMSGBOXES /NORESTART
 ; /NOREDIRECTIONGUARD, and /LAUNCH to start Arke again when it is done (with /BACKGROUND: in the
@@ -16,8 +16,9 @@
 ; and a process with it can't follow junctions a standard user made (Scoop's `current`: os error
 ; 448). 6.7.0 to 6.7.3 pass it on to the Arke started by [Run], and so does 6.7.4 when Setup didn't
 ; have to ask for elevation, as in a per-user install; Arke then starts itself again through the
-; desktop shell (redirection_guard.rs). An update is per-user and silent, so the updater turns the
-; mitigation off for it (/NOREDIRECTIONGUARD); an install started by hand keeps it.
+; desktop shell (crates/app/src/platform/windows/redirection_guard.rs). An update is per-user and
+; silent, so the updater turns the mitigation off for it (/NOREDIRECTIONGUARD); an install started
+; by hand keeps it.
 ; Uninstalling runs `arke.exe --uninstall --quiet` first, which undoes what Arke changed itself
 ; (the search service, "Open folders in Arke", saved passwords, its data folders). Settings are
 ; kept or removed as asked; /KEEPSETTINGS or /REMOVESETTINGS answer for the in-app "Remove Arke".
@@ -124,16 +125,31 @@ Name: "desktopicon"; Description: "{cm:CreateDesktopIcon}"; GroupDescription: "{
 Source: "{#SourceExe}"; DestDir: "{app}"; DestName: "arke.exe"; Flags: ignoreversion
 
 [Icons]
-Name: "{autoprograms}\Arke"; Filename: "{app}\arke.exe"
-Name: "{autodesktop}\Arke"; Filename: "{app}\arke.exe"; Tasks: desktopicon
+; The installed copy's AppUserModelID (`crates/platform/src/windows/app_id.rs`): pinned from
+; these, Arke shares the taskbar button of its windows (#589).
+Name: "{autoprograms}\Arke"; Filename: "{app}\arke.exe"; AppUserModelID: "Koimsurai.Arke"
+Name: "{autodesktop}\Arke"; Filename: "{app}\arke.exe"; AppUserModelID: "Koimsurai.Arke"; Tasks: desktopicon
+
+[Registry]
+; All users only (#451): "Open folders in Arke" points folders at Arke's COM class from HKCU, but a
+; program running as administrator doesn't read per-user COM classes, so it got "Class not
+; registered". The class in HKLM lets it reach Arke; RunAs "Interactive User" makes COM start
+; arke.exe as the signed-in user, never as administrator. On its own (the setting off) nothing uses
+; it. Uninstalling deletes both keys.
+Root: HKLM; Subkey: "Software\Classes\CLSID\{{8F3B6C21-4E7A-4D2B-9C5E-A1D04F7E3340}"; ValueType: string; ValueName: ""; ValueData: "Arke"; Flags: uninsdeletekey; Check: IsAdminInstallMode
+Root: HKLM; Subkey: "Software\Classes\CLSID\{{8F3B6C21-4E7A-4D2B-9C5E-A1D04F7E3340}"; ValueType: string; ValueName: "AppID"; ValueData: "{{8F3B6C21-4E7A-4D2B-9C5E-A1D04F7E3340}"; Check: IsAdminInstallMode
+Root: HKLM; Subkey: "Software\Classes\CLSID\{{8F3B6C21-4E7A-4D2B-9C5E-A1D04F7E3340}\LocalServer32"; ValueType: string; ValueName: ""; ValueData: """{app}\arke.exe"""; Check: IsAdminInstallMode
+Root: HKLM; Subkey: "Software\Classes\AppID\{{8F3B6C21-4E7A-4D2B-9C5E-A1D04F7E3340}"; ValueType: string; ValueName: "RunAs"; ValueData: "Interactive User"; Flags: uninsdeletekey; Check: IsAdminInstallMode
 
 [Run]
-Filename: "{app}\arke.exe"; Description: "{cm:LaunchProgram,Arke}"; Flags: nowait postinstall skipifsilent runasoriginaluser
+; Each Arke started here says so (`--from-setup`, and 0 in `--after-update 0`): it starts itself
+; again through the desktop shell, or the programs it opens stay tied to Setup (#414).
+Filename: "{app}\arke.exe"; Parameters: "--from-setup"; Description: "{cm:LaunchProgram,Arke}"; Flags: nowait postinstall skipifsilent runasoriginaluser
 ; After an update Arke reopens the tabs that were open (`--after-update`; 0: the old process is
 ; already gone, there is nothing to wait for).
 Filename: "{app}\arke.exe"; Parameters: "--after-update 0"; Check: LaunchAfterUpdate; Flags: nowait runasoriginaluser
 ; Updated while Arke ran in the background with no window open: back in the background.
-Filename: "{app}\arke.exe"; Parameters: "--background"; Check: LaunchInBackground; Flags: nowait runasoriginaluser
+Filename: "{app}\arke.exe"; Parameters: "--from-setup --background"; Check: LaunchInBackground; Flags: nowait runasoriginaluser
 
 [Code]
 var

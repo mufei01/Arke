@@ -1,4 +1,4 @@
-//! Display formatting: file sizes, counts and type labels.
+//! Display formatting: file sizes, counts, type labels and hex.
 
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicU32, Ordering};
@@ -22,6 +22,43 @@ pub fn format_size(bytes: u64) -> String {
         bytes,
         DECIMAL_SIZES.load(std::sync::atomic::Ordering::Relaxed),
     )
+}
+
+/// The Size column shows every size in KB, as File Explorer does (#1049). Process-wide.
+static KB_COLUMN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Turns the all-KB Size column on or off; returns whether it changed.
+pub fn set_kb_column(on: bool) -> bool {
+    KB_COLUMN.swap(on, std::sync::atomic::Ordering::Relaxed) != on
+}
+
+/// A size for the Size column: like [`format_size`], or while the all-KB setting is on, whole KB
+/// rounded up with thousands separators (`1,234 KB`; a file with content is never `0 KB`).
+pub fn format_size_column(bytes: u64) -> String {
+    if !KB_COLUMN.load(std::sync::atomic::Ordering::Relaxed) {
+        return format_size(bytes);
+    }
+    let step = if DECIMAL_SIZES.load(std::sync::atomic::Ordering::Relaxed) {
+        1000
+    } else {
+        1024
+    };
+    format_kb(bytes, step)
+}
+
+/// `bytes` in whole KB (`step` bytes each), rounded up, with thousands separators.
+fn format_kb(bytes: u64, step: u64) -> String {
+    let kb = bytes.div_ceil(step);
+    let digits = kb.to_string();
+    let mut out = String::with_capacity(digits.len() + digits.len() / 3 + 3);
+    for (i, ch) in digits.chars().enumerate() {
+        if i > 0 && (digits.len() - i).is_multiple_of(3) {
+            out.push(',');
+        }
+        out.push(ch);
+    }
+    out.push_str(" KB");
+    out
 }
 
 /// File size in base 1000 if `decimal`, otherwise 1024.
@@ -55,6 +92,38 @@ pub fn format_count(n: usize) -> String {
         out.push(ch);
     }
     out
+}
+
+/// `bytes` as lowercase hex, two digits per byte (`[0x0f, 0xa0]` is `"0fa0"`).
+///
+/// Hashes and raw data are written this way in files Arke keeps (cache folder names, device keys,
+/// backups) and compared with `.sha256` files, so the form must not change.
+pub fn hex(bytes: &[u8]) -> String {
+    const DIGITS: &[u8; 16] = b"0123456789abcdef";
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for &b in bytes {
+        out.push(char::from(DIGITS[usize::from(b >> 4)]));
+        out.push(char::from(DIGITS[usize::from(b & 0x0f)]));
+    }
+    out
+}
+
+/// The bytes [`hex`] wrote (either case is read), or `None` for an odd length or anything that
+/// is not a hex digit.
+pub fn from_hex(text: &str) -> Option<Vec<u8>> {
+    fn digit(c: u8) -> Option<u8> {
+        char::from(c)
+            .to_digit(16)
+            .and_then(|d| u8::try_from(d).ok())
+    }
+    // A digit left over: an odd length.
+    let (pairs, []) = text.as_bytes().as_chunks::<2>() else {
+        return None;
+    };
+    pairs
+        .iter()
+        .map(|&[high, low]| Some((digit(high)? << 4) | digit(low)?))
+        .collect()
 }
 
 /// Text for the Type column: the name Windows has for the type (as File Explorer shows it, so
@@ -451,9 +520,33 @@ mod tests {
     }
 
     #[test]
+    fn kb_column_rounds_up_like_file_explorer() {
+        assert_eq!(format_kb(0, 1024), "0 KB");
+        assert_eq!(format_kb(1, 1024), "1 KB");
+        assert_eq!(format_kb(1024, 1024), "1 KB");
+        assert_eq!(format_kb(1025, 1024), "2 KB");
+        assert_eq!(format_kb(1_500_000, 1000), "1,500 KB");
+        assert_eq!(format_kb(50 * 1024 * 1024, 1024), "51,200 KB");
+    }
+
+    #[test]
     fn counts() {
         assert_eq!(format_count(5), "5");
         assert_eq!(format_count(50000), "50,000");
         assert_eq!(format_count(1234567), "1,234,567");
+    }
+
+    #[test]
+    fn hex_round_trips() {
+        let bytes = [0u8, 1, 15, 16, 127, 128, 254, 255];
+        assert_eq!(hex(&bytes), "00010f107f80feff");
+        assert_eq!(hex(&[]), "");
+        assert_eq!(from_hex(&hex(&bytes)).as_deref(), Some(&bytes[..]));
+        assert_eq!(from_hex("ABcd").as_deref(), Some(&[0xab, 0xcd][..]));
+        assert_eq!(from_hex("").as_deref(), Some(&[][..]));
+        assert_eq!(from_hex("abc"), None);
+        assert_eq!(from_hex("zz"), None);
+        // `u8::from_str_radix` would take a sign.
+        assert_eq!(from_hex("+f"), None);
     }
 }

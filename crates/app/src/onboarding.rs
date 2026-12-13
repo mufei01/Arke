@@ -1,4 +1,4 @@
-//! The setup guide's presets ("Where are you coming from?") and the folder handling choice.
+//! The welcome page's presets ("Where are you coming from?") and the folder handling choice.
 //!
 //! A preset is a list of existing Arke settings set to the defaults of another file manager, so
 //! someone moving from it finds Arke working the way they are used to. It sets exactly the fields
@@ -8,13 +8,14 @@
 //! where Directory Opus and XYplorer (or Total Commander and Double Commander) may differ, the
 //! setting is left alone.
 //!
-//! The guide itself (the corner card) is `workspace_welcome.rs`.
+//! The page itself (the first run's first tab) is `workspace/welcome.rs`.
 
 use std::borrow::Cow;
 
 use rust_i18n::t;
 
 use crate::explorer::ViewMode;
+use crate::explorer::drop_policy::DragDefault;
 use crate::settings::{
     FolderOrder, NavScope, NewTabAction, Settings, SortBy, StartLocation, TabLayout,
 };
@@ -33,6 +34,7 @@ pub(crate) enum Source {
 }
 
 impl Source {
+    #[cfg(test)]
     pub(crate) const ALL: [Self; 4] = [Self::Explorer, Self::Commander, Self::Opus, Self::Finder];
 
     /// The program names on its tile.
@@ -57,6 +59,7 @@ impl Source {
     }
 
     /// Sets this preset's settings.
+    #[cfg(test)]
     pub(crate) fn apply(self, s: &mut Settings) {
         for item in self.items() {
             item.apply(s);
@@ -64,6 +67,7 @@ impl Source {
     }
 
     /// What applying it would change: the items that differ from `s`.
+    #[cfg(test)]
     pub(crate) fn changes(self, s: &Settings) -> Vec<Item> {
         self.items()
             .iter()
@@ -97,7 +101,7 @@ const EXPLORER: &[Item] = &[
 /// of its own, and the attributes column; no Type column.
 const COMMANDER: &[Item] = &[
     Item::SingleClick(false),
-    Item::Folders(FolderOrder::First),
+    Item::Folders(FolderOrder::AlwaysFirst),
     Item::Sort(SortBy::Name, false),
     Item::View(ViewMode::Details),
     Item::ShowHidden(false),
@@ -110,12 +114,13 @@ const COMMANDER: &[Item] = &[
     Item::Tabs(TabLayout::Horizontal),
     Item::NewTab(NewTabAction::CurrentFolder),
     Item::ConfirmRecycle(true),
+    Item::DragDefault(DragDefault::Copy),
 ];
 
 /// Directory Opus and XYplorer: only what both do out of the box.
 const OPUS: &[Item] = &[
     Item::SingleClick(false),
-    Item::Folders(FolderOrder::First),
+    Item::Folders(FolderOrder::AlwaysFirst),
     Item::Sort(SortBy::Name, false),
     Item::View(ViewMode::Details),
     Item::ShowExtensions(true),
@@ -166,6 +171,7 @@ pub(crate) enum Item {
     SidebarFollow(bool),
     Checkboxes(bool),
     ConfirmRecycle(bool),
+    DragDefault(DragDefault),
 }
 
 impl Item {
@@ -195,6 +201,7 @@ impl Item {
             Self::SidebarFollow(v) => s.sidebar_follow = v,
             Self::Checkboxes(v) => s.show_checkboxes = v,
             Self::ConfirmRecycle(v) => s.confirm_recycle = v,
+            Self::DragDefault(v) => s.drag_default = v,
         }
     }
 
@@ -221,6 +228,7 @@ impl Item {
             Self::SidebarFollow(v) => s.sidebar_follow == v,
             Self::Checkboxes(v) => s.show_checkboxes == v,
             Self::ConfirmRecycle(v) => s.confirm_recycle == v,
+            Self::DragDefault(v) => s.drag_default == v,
         }
     }
 
@@ -236,7 +244,7 @@ impl Item {
             Self::ShowExtensions(_) => t!("settings.show_extensions"),
             Self::ExtensionColumn(_) => column(t!("col.extension")),
             Self::TypeColumn(_) => column(t!("col.type")),
-            Self::AttributesColumn(_) => column(t!("col.attributes")),
+            Self::AttributesColumn(_) => column(crate::prefs::attributes_title()),
             Self::FullDates(_) => t!("settings.dates"),
             Self::DecimalSizes(_) => t!("settings.size_units"),
             Self::FolderSizes(_) => t!("settings.folder_sizes"),
@@ -247,6 +255,7 @@ impl Item {
             Self::SidebarFollow(_) => t!("settings.sidebar_follow"),
             Self::Checkboxes(_) => t!("settings.checkboxes"),
             Self::ConfirmRecycle(_) => t!("settings.confirm_recycle"),
+            Self::DragDefault(_) => t!("settings.drag_default"),
         }
     }
 
@@ -265,6 +274,7 @@ impl Item {
             | Self::Checkboxes(v)
             | Self::ConfirmRecycle(v) => on_off(v),
             Self::Folders(FolderOrder::First) => t!("settings.folders_first"),
+            Self::Folders(FolderOrder::AlwaysFirst) => t!("settings.folders_always_first"),
             Self::Folders(FolderOrder::Mixed) => t!("settings.folders_mixed"),
             Self::Sort(by, descending) => Cow::Owned(format!(
                 "{}, {}",
@@ -278,8 +288,9 @@ impl Item {
             Self::View(ViewMode::Details) => t!("settings.view_details"),
             Self::View(ViewMode::Icons) => t!("settings.view_icons"),
             Self::View(ViewMode::Columns) => t!("settings.view_columns"),
-            Self::FullDates(true) => t!("settings.dates_full"),
-            Self::FullDates(false) => t!("settings.dates_short"),
+            Self::View(ViewMode::Photos) => t!("settings.view_photos"),
+            Self::View(ViewMode::List) => t!("view.list"),
+            Self::FullDates(full) => crate::prefs::dates_label(full),
             Self::DecimalSizes(true) => t!("settings.size_units_decimal"),
             Self::DecimalSizes(false) => t!("settings.size_units_binary"),
             Self::Tabs(TabLayout::Horizontal) => t!("settings.tabs_top"),
@@ -293,6 +304,8 @@ impl Item {
             Self::Start(StartLocation::LastSession) => t!("settings.start_session"),
             Self::NavScope(NavScope::AcrossTabs) => t!("settings.nav_scope_across"),
             Self::NavScope(NavScope::WithinTab) => t!("settings.nav_scope_within"),
+            Self::DragDefault(DragDefault::Explorer) => t!("settings.drag_default_explorer"),
+            Self::DragDefault(DragDefault::Copy) => t!("settings.drag_default_copy"),
         }
     }
 }
@@ -317,12 +330,58 @@ fn sort_name(by: SortBy) -> Cow<'static, str> {
         SortBy::Size => t!("col.size"),
         SortBy::Created => t!("col.created"),
         SortBy::Extension => t!("col.extension"),
-        SortBy::Attributes => t!("col.attributes"),
+        SortBy::Attributes => crate::prefs::attributes_title(),
+        SortBy::Dimensions => t!("col.dimensions"),
     }
 }
 
-/// How Arke takes over from File Explorer (the guide's third step). The same three switches as
-/// Settings › Startup, with the same rules: taking over needs Arke to keep running in the
+/// The name of [`Takeover::Off`]: File Explorer, or whichever file manager the desktop has.
+pub(crate) const KEEP_TITLE: &str = if cfg!(windows) {
+    "onboarding.takeover_off"
+} else {
+    "onboarding.takeover_off_linux"
+};
+
+/// The folders the first run brings into the favorites, and where from: File Explorer's Quick
+/// access, or on Linux the file manager's bookmarks (GTK's, which GNOME Files, Caja, Nemo and
+/// Thunar share): `(title, description, reading, failed, summary, summary line)`.
+const fn pins_keys() -> [&'static str; 6] {
+    if cfg!(windows) {
+        [
+            "onboarding.pins_title",
+            "onboarding.pins_desc",
+            "onboarding.pins_reading",
+            "onboarding.pins_failed",
+            "welcome.sum_pins",
+            "welcome.pins_sub",
+        ]
+    } else {
+        [
+            "onboarding.pins_title_linux",
+            "onboarding.pins_desc_linux",
+            "onboarding.pins_reading_linux",
+            "onboarding.pins_failed_linux",
+            "welcome.sum_pins_linux",
+            "welcome.pins_sub_linux",
+        ]
+    }
+}
+
+/// The pins section's title ([`pins_keys`]).
+pub(crate) const PINS_TITLE: &str = pins_keys()[0];
+/// Its description.
+pub(crate) const PINS_DESC: &str = pins_keys()[1];
+/// While the pins are read.
+pub(crate) const PINS_READING: &str = pins_keys()[2];
+/// When they can't be.
+pub(crate) const PINS_FAILED: &str = pins_keys()[3];
+/// The section's name in the welcome page's summary.
+pub(crate) const SUM_PINS: &str = pins_keys()[4];
+/// The summary's line under the folders' names (`%{names}`).
+pub(crate) const PINS_SUB: &str = pins_keys()[5];
+
+/// How Arke takes over from File Explorer (the page's third section). The same three switches as
+/// Settings › Integration, with the same rules: taking over needs Arke to keep running in the
 /// background, and Win+E only means something while Arke opens folders.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) enum Takeover {
@@ -337,6 +396,13 @@ pub(crate) enum Takeover {
 
 impl Takeover {
     pub(crate) const ALL: [Self; 3] = [Self::Off, Self::Folders, Self::FoldersAndWinE];
+
+    /// The choices the page offers: Win+E and the File Explorer icon are Windows' own.
+    pub(crate) const OFFERED: &'static [Self] = if cfg!(windows) {
+        &Self::ALL
+    } else {
+        &[Self::Off, Self::Folders]
+    };
 
     /// What the settings have now.
     pub(crate) const fn of(s: &Settings) -> Self {
@@ -353,7 +419,7 @@ impl Takeover {
     }
 }
 
-/// The guide's third step, held until it is confirmed.
+/// The page's third section, held until Get started.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct Connect {
     pub(crate) takeover: Takeover,
@@ -364,14 +430,14 @@ pub(crate) struct Connect {
 }
 
 impl Connect {
-    /// The current settings; the Start menu shortcut is proposed (on) until it has been offered
-    /// once, as the first-run card did.
+    /// The current settings. Nothing outside Arke is proposed: the Start menu shortcut, like
+    /// opening folders and starting with Windows, stays as it is until it is ticked.
     pub(crate) const fn from_settings(s: &Settings, offer_start_menu: bool) -> Self {
         Self {
             takeover: Takeover::of(s),
             keep_running: s.keep_running,
             start_menu: if offer_start_menu {
-                Some(s.start_menu || !s.start_menu_offered)
+                Some(s.start_menu)
             } else {
                 None
             },
@@ -385,7 +451,7 @@ impl Connect {
         self.keep_running || self.takeover.needs_background()
     }
 
-    /// Writes it to the settings, as the switches in Settings › Startup would.
+    /// Writes it to the settings, as the switches in Settings › Integration would.
     pub(crate) const fn apply(&self, s: &mut Settings) {
         s.keep_running = self.background();
         s.open_folders_in_arke = self.takeover.needs_background();
@@ -442,6 +508,7 @@ mod tests {
             Item::SidebarFollow(_) => &["sidebar_follow"],
             Item::Checkboxes(_) => &["show_checkboxes"],
             Item::ConfirmRecycle(_) => &["confirm_recycle"],
+            Item::DragDefault(_) => &["drag_default"],
         }
     }
 
@@ -508,14 +575,23 @@ mod tests {
         let explorer = applied(Source::Explorer);
         assert!(explorer.show_extensions, "kept shown on purpose");
         assert!(!explorer.show_hidden);
+        assert_eq!(explorer.folders, FolderOrder::First);
         assert_eq!(explorer.tab_layout, TabLayout::Horizontal);
         assert_eq!(explorer.nav_scope, NavScope::WithinTab);
         let commander = applied(Source::Commander);
         assert!(commander.show_extension && commander.show_attributes && !commander.show_type);
         assert!(commander.confirm_recycle);
+        assert_eq!(commander.folders, FolderOrder::AlwaysFirst);
         assert_eq!(commander.new_tab, NewTabAction::CurrentFolder);
+        assert_eq!(
+            commander.drag_default,
+            DragDefault::Copy,
+            "plain drags copy"
+        );
+        assert_eq!(explorer.drag_default, DragDefault::Explorer);
         let opus = applied(Source::Opus);
         assert!(opus.show_extensions && opus.full_dates);
+        assert_eq!(opus.folders, FolderOrder::AlwaysFirst);
         let finder = applied(Source::Finder);
         assert_eq!(finder.default_view, ViewMode::Icons);
         assert_eq!(finder.folders, FolderOrder::Mixed);
@@ -537,10 +613,16 @@ mod tests {
     fn connect_follows_the_startup_rules() {
         let mut s = Settings::default();
         let mut c = Connect::from_settings(&s, true);
-        assert_eq!(c.takeover, Takeover::Off);
-        assert_eq!(c.start_menu, Some(true), "proposed until offered");
+        assert_eq!(c.takeover, Takeover::Off, "folders stay with File Explorer");
+        assert_eq!(
+            c.start_menu,
+            Some(false),
+            "nothing outside Arke is proposed"
+        );
+        assert!(!c.autostart);
         c.keep_running = false;
         c.takeover = Takeover::FoldersAndWinE;
+        c.start_menu = Some(true);
         c.apply(&mut s);
         assert!(s.open_folders_in_arke && s.win_e_opens_arke && s.keep_running);
         assert!(s.start_menu && s.start_menu_offered);

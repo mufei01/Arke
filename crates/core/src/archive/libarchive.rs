@@ -12,8 +12,8 @@
 
 use super::{
     ArchiveError, ArchiveItem, ArchiveKind, ArchiveListing, ExtractOptions, ExtractProgress,
-    ExtractSummary, SystemReaderError, cancelled, display_name, rar_volumes, safe_relative_path,
-    write_new_file,
+    ExtractSummary, Places, SystemReaderError, Verified, cancelled, display_name, rar_sums,
+    rar_volumes, write_new_file,
 };
 use std::ffi::{CStr, c_char, c_int, c_void};
 use std::fs;
@@ -156,6 +156,7 @@ struct Reader<'a> {
 
 impl Drop for Reader<'_> {
     fn drop(&mut self) {
+        // Its status is ignored: the handle is gone either way, and nothing is left to do.
         // SAFETY: `raw` came from archive_read_new and is freed exactly once, here.
         unsafe { (self.api.read_free)(self.raw) };
     }
@@ -302,40 +303,54 @@ impl<'a> Reader<'a> {
     /// `entry` must be the entry returned by the last successful `next_header` on this handle.
     unsafe fn header(&self, entry: *mut RawEntry) -> Header {
         let api = self.api;
-        // SAFETY: see the function contract; wide and narrow strings returned by
-        // libarchive are NUL-terminated and owned by the entry.
-        unsafe {
-            let wide = (api.entry_pathname_w)(entry);
-            let name = if wide.is_null() {
-                // No Unicode form: libarchive's bytes are in the ANSI code page, which
-                // safe_relative_path decodes with the legacy decoder.
-                let narrow = (api.entry_pathname)(entry);
-                if narrow.is_null() {
-                    Vec::new()
-                } else {
-                    CStr::from_ptr(narrow).to_bytes().to_vec()
-                }
+        // SAFETY: `entry` is the current entry (the function contract); the wide and narrow
+        // strings libarchive returns for it are NUL-terminated and owned by the entry.
+        let wide = unsafe { (api.entry_pathname_w)(entry) };
+        let name = if wide.is_null() {
+            // No Unicode form: libarchive's bytes are in the ANSI code page, which
+            // safe_relative_path decodes with the legacy decoder.
+            // SAFETY: as above.
+            let narrow = unsafe { (api.entry_pathname)(entry) };
+            if narrow.is_null() {
+                Vec::new()
             } else {
-                let mut len = 0;
-                while *wide.add(len) != 0 {
-                    len += 1;
-                }
-                String::from_utf16_lossy(std::slice::from_raw_parts(wide, len)).into_bytes()
-            };
-            let hardlink =
-                !(api.entry_hardlink_w)(entry).is_null() || !(api.entry_hardlink)(entry).is_null();
-            let kind = match (api.entry_filetype)(entry) & AE_IFMT {
-                _ if hardlink => EntryType::Other,
-                AE_IFREG => EntryType::File,
-                AE_IFDIR => EntryType::Dir,
-                _ => EntryType::Other,
-            };
-            Header {
-                name,
-                size: u64::try_from((api.entry_size)(entry)).unwrap_or(0),
-                kind,
-                encrypted: (api.entry_is_encrypted)(entry) != 0,
+                // SAFETY: as above; non-null.
+                unsafe { CStr::from_ptr(narrow) }.to_bytes().to_vec()
             }
+        } else {
+            let mut len = 0;
+            // SAFETY: as above; every unit up to the terminating NUL is inside the name.
+            while unsafe { wide.wrapping_add(len).read() } != 0 {
+                len += 1;
+            }
+            // SAFETY: the `len` units before the NUL were just read.
+            String::from_utf16_lossy(unsafe { std::slice::from_raw_parts(wide, len) }).into_bytes()
+        };
+        // SAFETY: as above.
+        let hardlink_w = unsafe { (api.entry_hardlink_w)(entry) };
+        // Asked only when there is no wide link name, as before.
+        let hardlink = !hardlink_w.is_null() || {
+            // SAFETY: as above.
+            let narrow = unsafe { (api.entry_hardlink)(entry) };
+            !narrow.is_null()
+        };
+        // SAFETY: as above.
+        let filetype = unsafe { (api.entry_filetype)(entry) };
+        let kind = match filetype & AE_IFMT {
+            _ if hardlink => EntryType::Other,
+            AE_IFREG => EntryType::File,
+            AE_IFDIR => EntryType::Dir,
+            _ => EntryType::Other,
+        };
+        // SAFETY: as above.
+        let size = unsafe { (api.entry_size)(entry) };
+        // SAFETY: as above.
+        let encrypted = unsafe { (api.entry_is_encrypted)(entry) } != 0;
+        Header {
+            name,
+            size: u64::try_from(size).unwrap_or(0),
+            kind,
+            encrypted,
         }
     }
 
@@ -423,6 +438,12 @@ pub(super) fn extract(
         .map(|m| m.len())
         .sum();
     let mut reader = Reader::open(api, kind, &volumes, opts.decode_legacy)?;
+    // The DLL passes on a file that doesn't match its checksum without a word.
+    let sums = (kind == ArchiveKind::Rar)
+        .then(|| rar_sums::read(&volumes))
+        .flatten();
+    let known = sums.as_ref().map(|sums| |size, crc| sums.has(size, crc));
+    let places = Places::new(dest);
     let mut summary = ExtractSummary::default();
     let mut progress = ExtractProgress {
         total,
@@ -436,7 +457,7 @@ pub(super) fn extract(
             summary.cancelled = true;
             return Ok(summary);
         }
-        let Some(rel) = safe_relative_path(&header.name, opts.decode_legacy) else {
+        let Some(rel) = places.relative(&header.name, opts.decode_legacy) else {
             summary.skipped_unsafe += 1;
             continue;
         };
@@ -458,8 +479,14 @@ pub(super) fn extract(
                     progress.done = position.load(Ordering::Relaxed).min(total);
                     (opts.progress)(progress);
                 };
-                write_new_file(&target, &mut reader, None, &mut on_bytes, opts)?
-                    .count(&mut summary);
+                match &known {
+                    Some(known) => {
+                        let file = Verified::new(&mut reader, known);
+                        write_new_file(&target, file, None, &mut on_bytes, opts)
+                    }
+                    None => write_new_file(&target, &mut reader, None, &mut on_bytes, opts),
+                }?
+                .count(&mut summary);
                 progress.files = summary.files;
             }
             EntryType::Other => summary.skipped_unsafe += 1,

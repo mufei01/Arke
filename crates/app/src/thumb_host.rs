@@ -1,9 +1,10 @@
-//! Video thumbnails come from Windows (`IShellItemImageFactory`, the thumbnails File Explorer
-//! shows) and are asked for in a separate process, `arke.exe --thumb-host`.
+//! Video thumbnails and audio files' cover art come from Windows (`IShellItemImageFactory`, the
+//! thumbnails File Explorer shows) and are asked for in a separate process, `arke.exe
+//! --thumb-host`, as are their details (frame size, length, bitrate) from the property system.
 //!
-//! Video decoders crash and hang on damaged or unusual files, whoever made them, so they stay out
-//! of Arke's process twice over: Windows already runs thumbnail providers in its own surrogate
-//! process, and the call that waits on it runs in this host.
+//! Video decoders and media parsers crash and hang on damaged or unusual files, whoever made
+//! them, so they stay out of Arke's process twice over: Windows already runs thumbnail providers
+//! in its own surrogate process, and the call that waits on it runs in this host.
 //!
 //! - A request past [`TIMEOUT`] means the host is stuck on that file: it is killed and the file
 //!   counts as having no thumbnail. The next request starts a new host.
@@ -18,13 +19,12 @@
 //! ([`arke_core::thumb_cache::encode`]) as hex. Only Arke's background loader thread talks to it.
 
 use std::io::{BufRead, BufReader, Write};
-use std::os::windows::io::AsRawHandle;
-use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, Command, Stdio};
 use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
+use arke_core::media_info::MediaDetails;
 use arke_core::thumbs::Thumbnail;
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
@@ -46,17 +46,20 @@ const IDLE: Duration = Duration::from_millis(400);
 const SPAWN_COOLDOWN: Duration = Duration::from_secs(60);
 #[cfg(test)]
 const SPAWN_COOLDOWN: Duration = Duration::from_millis(300);
-const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-const BELOW_NORMAL_PRIORITY_CLASS: u32 = 0x0000_4000;
 
 /// What a request asks the host to make.
 #[derive(Clone, Copy, Debug, Default, Serialize, Deserialize)]
 enum Kind {
-    /// Windows' thumbnail of a video.
+    /// Windows' thumbnail of a video (or an audio file's cover art).
     #[default]
     Video,
     /// First page of a PDF, from the Windows PDF renderer.
     Pdf,
+    /// A video's or audio file's details, from the property system; no picture.
+    Details,
+    /// What Windows' thumbnail cache holds of a file, running no thumbnail provider: an
+    /// online-only cloud file isn't downloaded for it (#1317).
+    Cached,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -73,6 +76,12 @@ struct Reply {
     id: u64,
     /// The compressed picture as hex, `None` when Windows has no thumbnail for the file.
     picture: Option<String>,
+    /// What a [`Kind::Details`] request asked for (`None`: nothing known).
+    #[serde(default)]
+    details: Option<MediaDetails>,
+    /// Why there is no picture, in the words of the system's error, for the log.
+    #[serde(default)]
+    why: Option<String>,
 }
 
 /// Why no answer came about the file itself.
@@ -103,12 +112,21 @@ pub(crate) fn run() {
         });
     let mut out = std::io::stdout().lock();
     while let Ok(request) = rx.recv_timeout(IDLE) {
-        let picture = make(request.kind, &request.path, request.max_side)
-            .and_then(|t| arke_core::thumb_cache::encode(&t))
-            .map(|bytes| to_hex(&bytes));
+        let (picture, details, why) = match request.kind {
+            Kind::Details => (None, details_of(&request.path), None),
+            kind => match make(kind, &request.path, request.max_side) {
+                Ok(t) => match arke_core::thumb_cache::encode(&t) {
+                    Some(bytes) => (Some(arke_core::format::hex(&bytes)), None, None),
+                    None => (None, None, Some("the picture could not be encoded".into())),
+                },
+                Err(why) => (None, None, Some(why)),
+            },
+        };
         let reply = Reply {
             id: request.id,
             picture,
+            details,
+            why,
         };
         let Ok(line) = serde_json::to_string(&reply) else {
             continue;
@@ -120,19 +138,41 @@ pub(crate) fn run() {
 }
 
 #[cfg(not(test))]
-fn make(kind: Kind, path: &Path, max_side: u32) -> Option<Thumbnail> {
+fn make(kind: Kind, path: &Path, max_side: u32) -> Result<Thumbnail, String> {
     match kind {
-        Kind::Video => crate::win_icons::video_thumbnail(path, max_side),
-        Kind::Pdf => crate::win_pdf::render_page(path, 0, (max_side, max_side))
-            .ok()
-            .map(|r| r.image),
+        Kind::Video => crate::platform::sys::make_video_thumbnail(path, max_side),
+        Kind::Cached => crate::platform::sys::make_cached_thumbnail(path, max_side),
+        Kind::Pdf => crate::platform::sys::render_pdf_page(path, 0, (max_side, max_side))
+            .map(|r| r.image)
+            .map_err(|e| format!("the PDF renderer failed: {e}")),
+        Kind::Details => Err("not a picture request".to_owned()),
     }
+}
+
+#[cfg(not(test))]
+fn details_of(path: &Path) -> Option<MediaDetails> {
+    crate::platform::sys::read_media_details(path)
+}
+
+/// In tests: `none*` has no details, `hang*` never answers, anything else is a 1080p clip.
+#[cfg(test)]
+fn details_of(path: &Path) -> Option<MediaDetails> {
+    let name = path
+        .file_name()
+        .map_or_default(|n| n.to_string_lossy().into_owned());
+    if name.starts_with("hang") {
+        loop {
+            std::thread::sleep(Duration::from_secs(60));
+        }
+    }
+    (!name.starts_with("none"))
+        .then(|| MediaDetails::from_raw(1920, 1080, 600_000_000, 5_000_000, 29_970))
 }
 
 /// In tests the host is the test binary itself, and file names choose what happens: `hang*` never
 /// answers, `crash*` ends the process, `none*` has no thumbnail, `slow*` takes a moment.
 #[cfg(test)]
-fn make(_kind: Kind, path: &Path, max_side: u32) -> Option<Thumbnail> {
+fn make(_kind: Kind, path: &Path, max_side: u32) -> Result<Thumbnail, String> {
     let name = path
         .file_name()
         .map_or_default(|n| n.to_string_lossy().into_owned());
@@ -145,13 +185,13 @@ fn make(_kind: Kind, path: &Path, max_side: u32) -> Option<Thumbnail> {
         std::process::exit(3);
     }
     if name.starts_with("none") {
-        return None;
+        return Err("no provider made a picture (test)".to_owned());
     }
     if name.starts_with("slow") {
         std::thread::sleep(Duration::from_millis(300));
     }
     let side = max_side.clamp(1, 32);
-    Some(Thumbnail {
+    Ok(Thumbnail {
         width: side,
         height: side,
         rgba: vec![200; (side * side * 4) as usize],
@@ -202,6 +242,18 @@ pub(crate) fn video_thumbnail(path: &Path, max_side: u32) -> Result<Option<Thumb
     )
 }
 
+/// The thumbnail Windows' thumbnail cache holds for `path`, fitted within `max_side`, asked in the
+/// video host; no thumbnail provider runs, so an online-only cloud file stays in the cloud
+/// (#1317). `Ok(None)` when the cache has none.
+pub(crate) fn cached_thumbnail(path: &Path, max_side: u32) -> Result<Option<Thumbnail>, HostError> {
+    ask(
+        &mut STATE.get_or_init(Mutex::default).lock(),
+        Kind::Cached,
+        path,
+        max_side,
+    )
+}
+
 /// First page of a PDF fitted within `max_side`, rendered in a host process: a malformed file
 /// that stalls or crashes the renderer costs only that file. `Ok(None)` when it has none.
 pub(crate) fn pdf_thumbnail(path: &Path, max_side: u32) -> Result<Option<Thumbnail>, HostError> {
@@ -220,12 +272,80 @@ pub(crate) fn pdf_thumbnail(path: &Path, max_side: u32) -> Result<Option<Thumbna
     )
 }
 
+/// A video's or audio file's details (frame size, length, bitrate) from the property system, read
+/// in the video host: a parser that hangs or crashes on the file costs only that file. `Ok(None)`
+/// when nothing is known.
+pub(crate) fn media_details(path: &Path) -> Result<Option<MediaDetails>, HostError> {
+    let reply = exchange(
+        &mut STATE.get_or_init(Mutex::default).lock(),
+        Kind::Details,
+        path,
+        0,
+    )?;
+    Ok(reply.and_then(|r| r.details))
+}
+
+/// The picture the host made for one request.
 fn ask(
     state: &mut State,
     kind: Kind,
     path: &Path,
     max_side: u32,
 ) -> Result<Option<Thumbnail>, HostError> {
+    let reply = exchange(state, kind, path, max_side)?;
+    let why = reply.as_ref().and_then(|r| r.why.clone());
+    let picture = reply
+        .and_then(|reply| reply.picture)
+        .and_then(|hex| arke_core::format::from_hex(&hex))
+        .and_then(|bytes| arke_core::thumb_cache::decode(&bytes));
+    if picture.is_none() {
+        note_gave_up(kind, path, why.as_deref());
+    }
+    Ok(picture)
+}
+
+/// Cases of [`gave_up_note`] already logged in this run.
+static GAVE_UP_LOGGED: arke_core::once::Seen = arke_core::once::Seen::new();
+
+/// The case and the log line for a file Windows made no thumbnail of: which source was asked (the
+/// shell's thumbnail providers, or the PDF renderer), for which type, and why it gave up. The
+/// case is the source and the extension, so one type's files make one line.
+fn gave_up_note(kind: Kind, path: &Path, why: Option<&str>) -> (String, String) {
+    let ext = path
+        .extension()
+        .map_or_default(|e| e.to_string_lossy().to_ascii_lowercase());
+    let source = match kind {
+        Kind::Pdf => "the PDF renderer",
+        Kind::Video | Kind::Details => "Windows' thumbnail providers",
+        Kind::Cached => "Windows' thumbnail cache",
+    };
+    let why = why.unwrap_or("it gave no answer (stalled or crashed)");
+    (
+        format!("{source}: .{ext}"),
+        format!(
+            "thumbnail: {source} made none for .{ext} files (first seen: {}); gave up: {why}",
+            path.display()
+        ),
+    )
+}
+
+/// Logs a file Windows made no thumbnail of ([`gave_up_note`]), once per run for each source and
+/// type: a folder of such files would otherwise fill the log.
+fn note_gave_up(kind: Kind, path: &Path, why: Option<&str>) {
+    let (case, line) = gave_up_note(kind, path, why);
+    if GAVE_UP_LOGGED.first(&case) {
+        log::info!("{line}");
+    }
+}
+
+/// Sends one request and waits for its reply; `Ok(None)` when the host stalled on it (and was
+/// ended) or crashed on it twice.
+fn exchange(
+    state: &mut State,
+    kind: Kind,
+    path: &Path,
+    max_side: u32,
+) -> Result<Option<Reply>, HostError> {
     for attempt in 0..2 {
         if state.host.is_none() {
             if state.blocked_until.is_some_and(|t| Instant::now() < t) {
@@ -237,7 +357,10 @@ fn ask(
                     state.host = Some(host);
                 }
                 Err(err) => {
-                    log::warn!("thumbnail host can't start: {err}");
+                    log::warn!(
+                        "thumbnail host can't start: {err} (code {})",
+                        crate::platform::os_code(&err)
+                    );
                     state.blocked_until = Some(Instant::now() + SPAWN_COOLDOWN);
                     return Err(HostError::Unavailable(err.to_string()));
                 }
@@ -265,12 +388,7 @@ fn ask(
         }
         loop {
             match host.replies.recv_timeout(TIMEOUT) {
-                Ok(reply) if reply.id == id => {
-                    return Ok(reply
-                        .picture
-                        .and_then(|hex| from_hex(&hex))
-                        .and_then(|bytes| arke_core::thumb_cache::decode(&bytes)));
-                }
+                Ok(reply) if reply.id == id => return Ok(Some(reply)),
                 // A late answer to a request given up on before.
                 Ok(_) => {}
                 Err(flume::RecvTimeoutError::Timeout) => {
@@ -333,13 +451,13 @@ fn spawn() -> std::io::Result<Host> {
     if BLOCK_SPAWN.load(std::sync::atomic::Ordering::Relaxed) {
         return Err(std::io::Error::other("blocked (test)"));
     }
-    let mut child = host_command()?
+    let mut command = host_command()?;
+    command
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .creation_flags(CREATE_NO_WINDOW | BELOW_NORMAL_PRIORITY_CLASS)
-        .spawn()?;
-    end_with_arke(&child);
+        .stderr(Stdio::null());
+    let mut child = crate::platform::sys::as_background_helper(&mut command).spawn()?;
+    crate::platform::sys::end_with_arke(&child);
     let (Some(stdin), Some(stdout)) = (child.stdin.take(), child.stdout.take()) else {
         let _ = child.kill();
         return Err(std::io::Error::other("no pipes to the thumbnail host"));
@@ -365,67 +483,6 @@ fn spawn() -> std::io::Result<Host> {
     })
 }
 
-/// The job hosts run in, created once and kept open until Arke exits (as a raw value: handles
-/// aren't Send).
-static JOB: OnceLock<Option<isize>> = OnceLock::new();
-
-/// Puts the host in a job object that ends its processes when Arke's last handle to it closes,
-/// which happens when Arke exits however it exits. Without it a host stuck in a decoder would
-/// outlive Arke.
-fn end_with_arke(child: &Child) {
-    use windows::Win32::Foundation::HANDLE;
-    use windows::Win32::System::JobObjects::{
-        AssignProcessToJobObject, CreateJobObjectW, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
-        JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JobObjectExtendedLimitInformation,
-        SetInformationJobObject,
-    };
-    let job = JOB.get_or_init(|| {
-        // SAFETY: plain Win32 calls; the job handle is deliberately kept open for the process's
-        // lifetime, and the limit struct is fully initialized.
-        unsafe {
-            let job = CreateJobObjectW(None, None).ok()?;
-            let mut limits = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
-            limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
-            SetInformationJobObject(
-                job,
-                JobObjectExtendedLimitInformation,
-                (&raw const limits).cast(),
-                size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
-            )
-            .ok()?;
-            Some(job.0 as isize)
-        }
-    });
-    if let Some(job) = *job {
-        // SAFETY: both handles are valid: the job is kept open, the child is alive here.
-        let assigned = unsafe {
-            AssignProcessToJobObject(HANDLE(job as *mut _), HANDLE(child.as_raw_handle().cast()))
-        };
-        if let Err(err) = assigned {
-            log::info!("thumbnail host: not in a job ({err}); it may outlive Arke if stuck");
-        }
-    }
-}
-
-fn to_hex(bytes: &[u8]) -> String {
-    use std::fmt::Write as _;
-    let mut out = String::with_capacity(bytes.len() * 2);
-    for b in bytes {
-        let _ = write!(out, "{b:02x}");
-    }
-    out
-}
-
-fn from_hex(text: &str) -> Option<Vec<u8>> {
-    if !text.len().is_multiple_of(2) {
-        return None;
-    }
-    (0..text.len())
-        .step_by(2)
-        .map(|i| u8::from_str_radix(text.get(i..i + 2)?, 16).ok())
-        .collect()
-}
-
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
@@ -433,7 +490,7 @@ pub(crate) mod tests {
     /// The host process in tests: the test binary started by [`host_command`] runs only this.
     #[test]
     #[ignore = "started by the thumbnail host tests as their host process"]
-    #[allow(
+    #[expect(
         clippy::print_stdout,
         reason = "ends the harness's line so replies start on their own"
     )]
@@ -460,13 +517,27 @@ pub(crate) mod tests {
             .and_then(|s| s.lock().host.as_ref().map(|h| h.child.id()))
     }
 
+    /// A file with no thumbnail is logged once per source and type, naming the source and the
+    /// reason; another type, or another source, is another line.
     #[test]
-    fn hex_round_trips() {
-        let bytes = [0u8, 1, 15, 16, 127, 128, 254, 255];
-        assert_eq!(to_hex(&bytes), "00010f107f80feff");
-        assert_eq!(from_hex(&to_hex(&bytes)).as_deref(), Some(&bytes[..]));
-        assert_eq!(from_hex("abc"), None);
-        assert_eq!(from_hex("zz"), None);
+    fn a_gave_up_note_names_the_source_and_why() {
+        let seen = arke_core::once::Seen::new();
+        let note = |kind, name: &str, why| {
+            gave_up_note(kind, &PathBuf::from(format!(r"C:\pics\{name}")), why)
+        };
+        let (case, line) = note(Kind::Video, "IMG_1.HEIC", Some("no handler (0x80004005)"));
+        assert_eq!(case, "Windows' thumbnail providers: .heic");
+        assert!(line.contains("Windows' thumbnail providers"), "{line}");
+        assert!(line.contains(".heic"), "{line}");
+        assert!(line.contains("no handler (0x80004005)"), "{line}");
+        assert!(seen.first(&case));
+        let (again, _) = note(Kind::Video, "IMG_2.heic", None);
+        assert!(!seen.first(&again), "the same type is logged once");
+        let (other, line) = note(Kind::Video, "a.zip", None);
+        assert!(seen.first(&other), "another type is another line");
+        assert!(line.contains("stalled or crashed"), "{line}");
+        let (pdf, _) = note(Kind::Pdf, "a.pdf", Some("damaged"));
+        assert_eq!(pdf, "the PDF renderer: .pdf");
     }
 
     /// A real host process answers; a file without a thumbnail is `Ok(None)`.
@@ -491,7 +562,7 @@ pub(crate) mod tests {
         assert!(started.elapsed() >= TIMEOUT, "waited for the timeout");
         assert!(started.elapsed() < TIMEOUT * 3, "no second try of a hang");
         assert!(host_pid().is_none(), "the stuck host was ended");
-        assert!(!process_alive(first), "and is gone");
+        assert!(!crate::platform::sys::process_alive(first), "and is gone");
         assert!(ask_for("holiday.mkv").unwrap().is_some());
         assert_ne!(host_pid(), Some(first));
     }
@@ -506,6 +577,25 @@ pub(crate) mod tests {
         assert!(pdf("hang.pdf").unwrap().is_none());
         assert!(ask_for("holiday.mkv").unwrap().is_some());
         assert!(pdf("b.pdf").unwrap().is_some(), "a new PDF host starts");
+    }
+
+    /// Details come from the video host, a request of their own between thumbnails; a file with
+    /// none is `Ok(None)`, and one the parser hangs on is given up after the timeout.
+    #[test]
+    fn details_come_from_the_host() {
+        let _serial = SERIAL.lock();
+        let clip = |name: &str| media_details(&PathBuf::from(format!(r"C:\clips\{name}")));
+        let details = clip("trip.mp4").unwrap().expect("details");
+        assert_eq!(details.resolution(), Some((1920, 1080)));
+        assert_eq!(details.duration_ms, Some(60_000));
+        assert_eq!(details.frame_rate, Some(29_970), "read with the rest");
+        assert!(
+            ask_for("trip.mp4").unwrap().is_some(),
+            "thumbnails still work"
+        );
+        assert!(clip("none.mp3").unwrap().is_none());
+        assert!(clip("hang.mkv").unwrap().is_none());
+        assert!(clip("holiday.mkv").unwrap().is_some(), "a new host answers");
     }
 
     /// A file the decoder crashes on: tried once more in a new host, then it has none; other files
@@ -524,7 +614,7 @@ pub(crate) mod tests {
         assert!(ask_for("trip.mp4").unwrap().is_some());
         let first = host_pid().expect("a host");
         let deadline = Instant::now() + Duration::from_secs(10);
-        while process_alive(first) {
+        while crate::platform::sys::process_alive(first) {
             assert!(Instant::now() < deadline, "the idle host didn't exit");
             std::thread::sleep(Duration::from_millis(50));
         }
@@ -560,48 +650,17 @@ pub(crate) mod tests {
     /// The host is in Arke's job, so it ends with Arke even when stuck in a decoder.
     #[test]
     fn the_host_ends_with_arke() {
-        use windows::Win32::Foundation::HANDLE;
-        use windows::Win32::System::JobObjects::IsProcessInJob;
         let _serial = SERIAL.lock();
         assert!(ask_for("trip.mp4").unwrap().is_some());
         // The host stays alive (these tests run one at a time), so its handle stays valid.
-        let process = STATE
+        let inside = STATE
             .get()
             .expect("a host was started")
             .lock()
             .host
             .as_ref()
-            .map(|h| h.child.as_raw_handle() as isize)
+            .map(|h| crate::platform::sys::in_helper_job(&h.child))
             .expect("a host");
-        let job = JOB.get().copied().flatten().expect("a job");
-        let mut inside = windows::core::BOOL::default();
-        // SAFETY: both handles are valid while the host is alive and the job is kept open.
-        unsafe {
-            IsProcessInJob(
-                HANDLE(process as *mut _),
-                Some(HANDLE(job as *mut _)),
-                &raw mut inside,
-            )
-        }
-        .expect("IsProcessInJob");
-        assert!(inside.as_bool());
-    }
-
-    fn process_alive(pid: u32) -> bool {
-        use windows::Win32::Foundation::{CloseHandle, STILL_ACTIVE};
-        use windows::Win32::System::Threading::{
-            GetExitCodeProcess, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
-        };
-        // SAFETY: the handle is closed below; the exit code is a valid out pointer.
-        unsafe {
-            let Ok(process) = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) else {
-                return false;
-            };
-            let mut code = 0u32;
-            let alive =
-                GetExitCodeProcess(process, &raw mut code).is_ok() && code == STILL_ACTIVE.0 as u32;
-            let _ = CloseHandle(process);
-            alive
-        }
+        assert!(inside);
     }
 }
