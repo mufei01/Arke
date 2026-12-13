@@ -141,7 +141,7 @@ pub(crate) use view::toasts::{error_toast_keyed, toast_width};
 use crate::bench::Bench;
 use crate::media::MediaStore;
 use crate::redraw::Stores;
-use crate::settings::{Density, SettingsStore};
+use crate::settings::{Density, IconSource, SettingsStore};
 use crate::shell::WindowRef;
 use crate::shell::{Place, Shell};
 use crate::text_input::TextInput;
@@ -1192,6 +1192,8 @@ pub(crate) struct DisplayPrefs {
     pub(crate) group_rows: bool,
     /// Show thumbnails in the grid (settings).
     pub(crate) show_thumbnails: bool,
+    /// Arke's own icons, or the ones File Explorer shows (settings).
+    pub(crate) icon_source: IconSource,
     /// Read images and exe icons on network locations too (settings, off by default).
     pub(crate) network_thumbnails: bool,
     /// Names given to mapped drives and network places (settings), shown for their roots.
@@ -1220,6 +1222,7 @@ impl DisplayPrefs {
             status_chip: settings.status_chip,
             group_rows: settings.group_rows,
             show_thumbnails: settings.show_thumbnails,
+            icon_source: settings.icon_source,
             network_thumbnails: settings.network_thumbnails,
             place_names: settings.place_names.clone(),
             language: crate::settings::Language::System,
@@ -1572,6 +1575,7 @@ impl Explorer {
             self.ensure_sorted(cx);
         }
         self.display.show_thumbnails = settings.show_thumbnails;
+        self.display.icon_source = settings.icon_source;
         self.display.network_thumbnails = settings.network_thumbnails;
         self.display.place_names = settings.place_names.clone();
         self.tree_setting(settings.details_tree);

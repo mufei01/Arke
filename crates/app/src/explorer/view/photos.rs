@@ -303,7 +303,7 @@ impl Explorer {
                 let px_size =
                     thumbnails.then(|| arke_core::thumbs::source_size(cell.w.max(cell.h), scale));
                 let image = allowed
-                    .then(|| MediaKey::sized(&dir, &entry, px_size))
+                    .then(|| MediaKey::sized(&dir, &entry, px_size, self.display.icon_source))
                     .flatten()
                     .and_then(|k| media.get_or_nearby(&k.with_icon_px(icon_px)));
                 div()
@@ -456,7 +456,7 @@ impl Explorer {
             let cell = laid.wall.cells.get(ix)?;
             let px = thumbnails.then(|| arke_core::thumbs::source_size(cell.w.max(cell.h), scale));
             let key = if allowed {
-                MediaKey::sized(&dir, entry, px)
+                MediaKey::sized(&dir, entry, px, self.display.icon_source)
             } else {
                 MediaKey::unread(&dir, entry, thumbnails)
             };

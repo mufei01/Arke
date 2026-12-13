@@ -2248,6 +2248,10 @@ impl RecycleBin {
             .read(cx)
             .settings
             .show_thumbnails;
+        let icons = crate::settings::SettingsStore::global(cx)
+            .read(cx)
+            .settings
+            .icon_source;
         let icon = f32::from(theme::icon());
         let icon_px = crate::media::icon_source_px(icon, self.scale);
         let thumb_px = thumbnails.then(|| arke_core::thumbs::source_size(icon, self.scale.max(1.)));
@@ -2261,7 +2265,7 @@ impl RecycleBin {
                 let local = media.update(cx, |m, _| m.media_allowed(&path));
                 let entry = row_entry(item);
                 let key = if local {
-                    MediaKey::at(path, &entry, thumb_px)
+                    MediaKey::at(path, &entry, thumb_px, icons)
                 } else {
                     MediaKey::type_icon(&entry)
                 };

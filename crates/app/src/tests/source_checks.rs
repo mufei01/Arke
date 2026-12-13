@@ -214,6 +214,7 @@ fn code_stays_in_its_layer() {
         "app/legacy_tools.rs",
         "app/uninstall.rs",
         "app/shell.rs",
+        "app/win_icon_notify.rs",
         "app/tests/live_preview_save.rs",
         "app/tests/live_recycle.rs",
         "app/tests/virtual_drop.rs",
@@ -1931,6 +1932,11 @@ const WINDOW_REFRESHES: &[(&str, usize, &str)] = &[
         "workspace/pindrop.rs",
         1,
         "the pin zone's folder check during a drag (PinDrop, listed in NOT_DRAWN)",
+    ),
+    (
+        "media.rs",
+        1,
+        "association changes redraw all windows: new icons need a repaint everywhere",
     ),
 ];
 

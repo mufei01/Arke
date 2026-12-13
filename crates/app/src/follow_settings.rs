@@ -412,6 +412,7 @@ pub(crate) fn start_type_names(cx: &mut App) {
     media::start_handler_probe(platform::sys::has_thumbnail_handler, move || {
         let _ = notify_handlers.try_send(());
     });
+    media::start_assoc_watch(cx);
     cx.spawn(async move |cx| {
         while rx.recv_async().await.is_ok() {
             cx.update(App::refresh_windows);

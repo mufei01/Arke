@@ -2032,6 +2032,54 @@ settings.show_extensions:
   fr: "Afficher les extensions de noms de fichiers"
   ko: "파일 확장명 표시"
   th: "แสดงนามสกุลไฟล์"
+settings.icon_source:
+  en: "File icons"
+  zh-TW: "檔案圖示"
+  zh-CN: "文件图标"
+  de: Dateisymbole
+  es: Iconos de archivos
+  pt-BR: Ícones de arquivos
+  ja: ファイルのアイコン
+  ru: "Значки файлов"
+  fr: "Icônes de fichiers"
+  ko: "파일 아이콘"
+  th: "ไอคอนไฟล์"
+settings.icon_source_desc:
+  en: "Arke's own, or the ones File Explorer shows for programs, file types and folders with a custom icon. Windows' icons follow installed programs."
+  zh-TW: "使用 Arke 自帶的圖示，或使用 Windows 檔案總管顯示的圖示：程式、檔案類型與自訂圖示的資料夾都依檔案總管顯示，安裝軟體後跟著變更。"
+  zh-CN: "使用 Arke 自带的图标，或使用 Windows 资源管理器显示的图标：程序、文件类型和自定义图标的文件夹都按资源管理器显示，安装软件后跟着变化。"
+  de: Arkes eigene Symbole oder die, die der Windows-Explorer für Programme, Dateitypen und Ordner mit eigenem Symbol zeigt. Windows-Symbole folgen installierten Programmen.
+  es: Los propios de Arke o los que muestra el Explorador de Windows para programas, tipos de archivo y carpetas con un icono propio. Los iconos de Windows siguen a los programas instalados.
+  pt-BR: Os ícones do Arke ou os que o Explorador de Arquivos do Windows mostra para programas, tipos de arquivo e pastas com um ícone próprio. Os ícones do Windows acompanham os programas instalados.
+  ja: Arke 独自のアイコン、または Windows エクスプローラーがプログラム、ファイルの種類、アイコンを変更したフォルダーに表示するアイコン。Windows のアイコンはインストールしたプログラムに合わせて変わります。
+  ru: "Собственные значки Arke или те, которые Проводник Windows показывает для программ, типов файлов и папок с собственным значком. Значки Windows следуют за установленными программами."
+  fr: "Les propres d'Arke ou ceux que l'Explorateur Windows affiche pour les programmes, les types de fichiers et les dossiers avec une icône propre. Les icônes de Windows suivent les programmes installés."
+  ko: "Arke의 기본 아이콘 또는 Windows 탐색기가 프로그램, 파일 형식, 사용자 정의 아이콘이 있는 폴더에 표시하는 아이콘. Windows 아이콘은 설치된 프로그램을 따라갑니다."
+  th: "ไอคอนของ Arke เอง หรือไอคอนที่ File Explorer แสดงสำหรับ โปรแกรม ประเภทไฟล์ และโฟลเดอร์ที่มีไอคอนเอง ไอคอนของ Windows จะตามโปรแกรมที่ติดตั้ง"
+settings.icon_source_arke:
+  en: "Arke"
+  zh-TW: "Arke"
+  zh-CN: "Arke"
+  de: "Arke"
+  es: "Arke"
+  pt-BR: "Arke"
+  ja: "Arke"
+  ru: "Arke"
+  fr: "Arke"
+  ko: "Arke"
+  th: "Arke"
+settings.icon_source_windows:
+  en: "Windows"
+  zh-TW: "Windows"
+  zh-CN: "Windows"
+  de: "Windows"
+  es: "Windows"
+  pt-BR: "Windows"
+  ja: "Windows"
+  ru: "Windows"
+  fr: "Windows"
+  ko: "Windows"
+  th: "Windows"
 settings.show_thumbnails:
   en: "Show thumbnails"
   zh-TW: "顯示縮圖"

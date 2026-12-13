@@ -102,7 +102,7 @@ fn per_file_icon_types_are_asked_per_file() {
     );
     let key = |name: &str, attributes: u32| {
         let entry = Entry::new(name, EntryKind::File, 10, None, attributes);
-        MediaKey::sized(dir, &entry, None).unwrap()
+        MediaKey::sized(dir, &entry, None, crate::settings::IconSource::Arke).unwrap()
     };
     assert_eq!(
         key("plan.dwf", 0).path,
@@ -163,7 +163,12 @@ fn png_claiming(w: u32, h: u32) -> Vec<u8> {
 #[cfg_attr(not(windows), ignore = "written with Windows paths")]
 fn images_arke_cant_decode_ask_windows(cx: &mut TestAppContext) {
     let big = arke_core::filetype::MAX_THUMBNAIL_SOURCE + 1;
-    let key = MediaKey::sized(Path::new(r"C:\pics824"), &file("scan.png", big), Some(192))
+    let key = MediaKey::sized(
+        Path::new(r"C:\pics824"),
+        &file("scan.png", big),
+        Some(192),
+        crate::settings::IconSource::Arke,
+    )
         .expect("a key for an oversized image");
     assert_eq!(key.kind, MediaKind::Video);
 
@@ -469,6 +474,7 @@ fn types_with_a_thumbnail_handler_ask_windows(cx: &mut TestAppContext) {
         Path::new(r"C:\handlers"),
         &file("broken.tmbx", 100),
         Some(192),
+        crate::settings::IconSource::Arke,
     )
     .expect("a key");
     assert_eq!(broken.kind, MediaKind::SystemIcon);
@@ -483,7 +489,7 @@ fn online_only_files_ask_for_their_cloud_thumbnail(cx: &mut TestAppContext) {
     const ONLINE: u32 = 0x400 | 0x40_0000;
     let online = |name: &str| Entry::new(name, EntryKind::File, 5_000_000, None, ONLINE);
     let dir = Path::new(r"C:\OneDrive\pics");
-    let key = |entry: &Entry, px| MediaKey::sized(dir, entry, px);
+    let key = |entry: &Entry, px| MediaKey::sized(dir, entry, px, crate::settings::IconSource::Arke);
     assert_eq!(
         key(&online("trip.jpg"), Some(192)).map(|k| k.kind),
         Some(MediaKind::Cloud)
@@ -774,7 +780,12 @@ fn design_files_show_the_thumbnail_they_carry(cx: &mut TestAppContext) {
     ];
     let px = view.update(cx, |v, _| v.thumbnail_px());
     let plain_key = || {
-        MediaKey::sized(Path::new(r"C:\art365"), &file("plain.ai", 100), Some(px))
+        MediaKey::sized(
+            Path::new(r"C:\art365"),
+            &file("plain.ai", 100),
+            Some(px),
+            crate::settings::IconSource::Arke,
+        )
             .map(|key| key.path)
     };
     let deadline = Instant::now() + Duration::from_secs(20);
@@ -1445,6 +1456,7 @@ fn a_photos_preview_stands_in_until_the_photo_is_read(cx: &mut TestAppContext) {
         Path::new(r"C:\hdd"),
         &file("IMG_0001.JPG", 7_000_000),
         Some(384),
+        crate::settings::IconSource::Arke,
     )
     .expect("a thumbnail");
     let preview = photo.preview().expect("bigger than its preview");

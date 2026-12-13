@@ -712,6 +712,16 @@ pub(super) static ROWS: &[Row] = &[
     )
     .holds(on_off!(show_extensions)),
     Row::new(
+        (P::Browsing, G::Shown, 45),
+        "icon-source",
+        "settings.icon_source",
+        files::icon_source,
+    )
+    .holds(plain!(icon_source, |s| label_of(
+        &files::icon_source_options(),
+        &s.icon_source
+    ))),
+    Row::new(
         (P::Browsing, G::Shown, 50),
         "show-thumbnails",
         "settings.show_thumbnails",

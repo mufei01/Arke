@@ -143,6 +143,8 @@ mod update_route;
 mod update_sig;
 mod video_host;
 mod whats_new;
+#[cfg(windows)]
+mod win_icon_notify;
 mod window_place;
 mod workspace;
 

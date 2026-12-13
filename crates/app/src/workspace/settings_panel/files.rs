@@ -11,7 +11,7 @@ use super::rows::{card, choice, command_field, set, sub_row, sub_row_with, switc
 use super::{Page, SettingsPanel};
 use crate::assets::Icon;
 use crate::explorer::drop_policy::DragDefault;
-use crate::settings::{NavScope, Settings, SettingsStore};
+use crate::settings::{IconSource, NavScope, Settings, SettingsStore};
 use crate::text_input::{InputEvent, TextInput};
 use crate::theme;
 
@@ -123,6 +123,31 @@ fn thumbnail_controls(s: &Settings, cx: &mut Context<SettingsPanel>) -> AnyEleme
         ))
         .child(toggle)
         .into_any_element()
+}
+
+/// Which icons the list shows: Arke's own, or the ones File Explorer shows.
+pub(super) fn icon_source_options() -> [(IconSource, Cow<'static, str>); 2] {
+    [
+        (IconSource::Arke, t!("settings.icon_source_arke")),
+        (IconSource::Windows, t!("settings.icon_source_windows")),
+    ]
+}
+
+/// "File icons": Arke's own icons, or the ones File Explorer shows for programs, file types and
+/// folders with a custom icon.
+pub(super) fn icon_source(p: &Page<'_>, _: &mut Context<SettingsPanel>) -> AnyElement {
+    card(
+        Icon::Image,
+        t!("settings.icon_source"),
+        Some(t!("settings.icon_source_desc")),
+        choice(
+            "icon-source",
+            &icon_source_options(),
+            p.s.icon_source,
+            |st, v| st.icon_source = v,
+            p.ui,
+        ),
+    )
 }
 
 // Browsing › Clicking and navigating.

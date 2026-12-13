@@ -148,7 +148,7 @@ fn settings_summary(s: &Settings) -> String {
     format!(
         "- theme {:?}, material {:?}, density {:?}, tabs {:?}\n\
          - view {:?}, sort {:?}{}, folders {:?}, groups {}, per-folder views {}\n\
-         - hidden {}, protected {}, extensions {}, thumbnails {} (network {}), folder sizes {}\n\
+         - hidden {}, protected {}, extensions {}, icons {:?}, thumbnails {} (network {}), folder sizes {}\n\
          - single click {} (point to select {}), check boxes {}, status chip {}, preview {}, \
          search this PC {}\n\
          - keep running {}, start {:?}\n",
@@ -169,6 +169,7 @@ fn settings_summary(s: &Settings) -> String {
         s.show_hidden,
         s.show_protected,
         s.show_extensions,
+        s.icon_source,
         s.show_thumbnails,
         s.network_thumbnails,
         s.folder_sizes,

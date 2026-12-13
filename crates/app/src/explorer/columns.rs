@@ -381,7 +381,7 @@ impl Explorer {
             let keys: Vec<Option<MediaKey>> = range
                 .clone()
                 .map(|ix| {
-                    let key = MediaKey::for_entry(&dir, entries.get(ix)?, false)?;
+                    let key = MediaKey::for_entry(&dir, entries.get(ix)?, false, self.display.icon_source)?;
                     Some(key.with_icon_px(icon_px))
                 })
                 .collect();

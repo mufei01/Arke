@@ -517,7 +517,7 @@ impl Explorer {
             self.measured.ui_scale,
         );
         let key = if self.media_ok(&dir, cx) {
-            crate::media::MediaKey::at(path.clone(), &entry, None)
+            crate::media::MediaKey::at(path.clone(), &entry, None, self.display.icon_source)
         } else {
             crate::media::MediaKey::unread(&dir, &entry, false)
         };

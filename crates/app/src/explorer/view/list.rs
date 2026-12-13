@@ -624,12 +624,15 @@ impl Explorer {
         // Elsewhere (network shares) only type icons: they read no file.
         let allowed = self.media_ok(&dir, cx);
         let thumb_px = (thumbnails && self.display.show_thumbnails).then(|| self.thumbnail_px());
+        let icons = self.display.icon_source;
         // A folder shows the pictures it holds (#324) in the icons view from medium icons up, with
         // thumbnails on, and only on local disks: it reads the folder, which a network share or a
-        // cloud folder must not be made to do for every subfolder shown.
+        // cloud folder must not be made to do for every subfolder shown. "Windows icons" shows the
+        // folder's own icon instead, so its pictures are not asked for.
         let folder_px = thumb_px
             .filter(|_| self.icons.size >= crate::explorer::IconSize::MEDIUM)
-            .filter(|_| self.media_is_local(&dir, cx));
+            .filter(|_| self.media_is_local(&dir, cx))
+            .filter(|_| icons != crate::settings::IconSource::Windows);
         // Known folders (Desktop, Downloads...) show their own icon instead (#915). Those found by
         // their desktop.ini are marked folders, which show none anyway.
         let known = folder_px.map(|_| KnownHere::new(&dir, &self.places));
@@ -648,7 +651,9 @@ impl Explorer {
                     folder_px
                         .filter(|_| known.as_ref().is_none_or(|here| here.of(e).is_none()))
                         .and_then(|px| MediaKey::folder_pictures(&dir, e, px))
-                        .or_else(|| MediaKey::sized(&dir, e, thumb_px))
+                        .or_else(|| MediaKey::sized(&dir, e, thumb_px, icons))
+                } else if icons == crate::settings::IconSource::Windows {
+                    MediaKey::windows_type_icon(e)
                 } else {
                     MediaKey::unread(&dir, e, thumb_px.is_some())
                 };
