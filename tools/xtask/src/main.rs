@@ -1013,36 +1013,79 @@ fn make_latest_copies(packaged: &[PathBuf], version: &str) -> Result<Vec<PathBuf
 }
 
 /// The release page: the download table, then the notes. Arke's own notes file stays the list.
-/// The Linux row is there when the release has Linux files.
+/// The Windows columns are the architectures the release actually has (this fork publishes x64
+/// alone unless an ARM64 build was made), and the Linux row is there when it has Linux files.
 fn release_page(repo: &str, version: &str, packaged: &[PathBuf], notes: &str) -> String {
     let linux = packaged
         .iter()
         .any(|f| f.to_string_lossy().ends_with(LINUX_FILES[0]));
-    format!("{}\n\n{notes}", download_table(repo, version, linux))
+    let windows: Vec<Arch> = ARCHES
+        .iter()
+        .copied()
+        .filter(|arch| {
+            let exe = exe_name(version, *arch);
+            packaged
+                .iter()
+                .any(|file| file.file_name().is_some_and(|name| name == exe.as_str()))
+        })
+        .collect();
+    let table = download_table(repo, version, linux, &windows);
+    if table.is_empty() {
+        notes.to_owned()
+    } else {
+        format!("{table}\n\n{notes}")
+    }
 }
 
-/// The table that opens the release page: the installer and the portable exe for each
-/// architecture, linked to this release's files (`repo` is `owner/name`); with `linux`, a row
-/// with the Linux tarball and packages too (x86_64 under x64, aarch64 under ARM64).
-fn download_table(repo: &str, version: &str, linux: bool) -> String {
+/// The table that opens the release page: the installer and the portable exe for each of the
+/// Windows `arches` the release has, linked to this release's files (`repo` is `owner/name`);
+/// with `linux`, a row with the Linux tarball and packages too (x86_64 under x64, aarch64 under
+/// ARM64).
+fn download_table(repo: &str, version: &str, linux: bool, windows: &[Arch]) -> String {
+    if windows.is_empty() && !linux {
+        return String::new();
+    }
     let link = |file: &str, label: &str| {
         format!("[{label}](https://github.com/{repo}/releases/download/v{version}/{file})")
     };
     let row = |label: &str, name: fn(&str, Arch) -> String| {
-        let cells: Vec<String> = ARCHES
+        let cells: Vec<String> = windows
             .iter()
             .map(|arch| {
                 let file = name(version, *arch);
                 link(&file, &file)
             })
             .collect();
-        format!("| **{label}** | {} |", cells.join(" | "))
+        if cells.is_empty() {
+            String::new()
+        } else {
+            format!("| **{label}** | {} |", cells.join(" | "))
+        }
     };
-    let mut table = format!(
-        "| | x64 | ARM64 |\n| --- | --- | --- |\n{}\n{}",
-        row("Installer", setup_name),
-        row("Portable", exe_name)
-    );
+    let mut table = String::new();
+    if !windows.is_empty() {
+        let header: Vec<&str> = windows
+            .iter()
+            .map(|arch| {
+                if arch.name == "arm64" {
+                    "ARM64"
+                } else {
+                    arch.name
+                }
+            })
+            .collect();
+        let rule = vec!["---"; windows.len()].join(" | ");
+        let _ = write!(table, "| | {} |\n| --- | {} |", header.join(" | "), rule);
+        for (label, name) in [
+            ("Installer", setup_name as fn(&str, Arch) -> String),
+            ("Portable", exe_name),
+        ] {
+            let line = row(label, name);
+            if !line.is_empty() {
+                let _ = write!(table, "\n{line}");
+            }
+        }
+    }
     if linux {
         let cells: Vec<String> = LINUX_ARCHES
             .iter()
@@ -1057,7 +1100,10 @@ fn download_table(repo: &str, version: &str, linux: bool) -> String {
                 links.join(" · ")
             })
             .collect();
-        let _ = write!(table, "\n| **Linux** | {} |", cells.join(" | "));
+        if !windows.is_empty() {
+            let _ = write!(table, "\n");
+        }
+        let _ = write!(table, "| **Linux** | {} |", cells.join(" | "));
     }
     table
 }
@@ -1861,7 +1907,7 @@ mod tests {
 
     #[test]
     fn the_release_page_opens_on_a_download_table() {
-        let table = download_table("Koimsurai/Arke", "0.12.0", false);
+        let table = download_table("Koimsurai/Arke", "0.12.0", false, &ARCHES);
         let lines: Vec<&str> = table.lines().collect();
         assert_eq!(lines.len(), 4);
         assert_eq!(lines[0], "| | x64 | ARM64 |");
@@ -1875,8 +1921,23 @@ mod tests {
         );
         assert!(lines[3].starts_with("| **Portable** | [arke-0.12.0.exe]("));
         assert!(lines[3].contains("[arke-0.12.0-arm64.exe]("));
+        // A release built for x64 alone names only the files it has: no dead ARM64 links.
+        let table = download_table("mufei01/Arke", "0.14.0", false, &ARCHES[..1]);
+        let lines: Vec<&str> = table.lines().collect();
+        assert_eq!(lines.len(), 4);
+        assert_eq!(lines[0], "| | x64 |");
+        assert_eq!(lines[1], "| --- | --- |");
+        assert!(!table.contains("arm64"));
+        let page = release_page(
+            "mufei01/Arke",
+            "0.14.0",
+            &[PathBuf::from("dist/arke-0.14.0.exe")],
+            "notes",
+        );
+        assert!(page.contains("| | x64 |"));
+        assert!(page.ends_with("\n\nnotes"));
         // A release with Linux files has a row for them.
-        let table = download_table("Koimsurai/Arke", "0.12.0", true);
+        let table = download_table("Koimsurai/Arke", "0.12.0", true, &ARCHES);
         let linux = table.lines().nth(4).unwrap();
         assert_eq!(
             linux,
