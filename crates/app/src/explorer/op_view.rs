@@ -114,8 +114,8 @@ struct Row {
     admin: Option<crate::op_center::AdminAsk>,
     /// A job that failed on several items: the list of every one, and whether it is open.
     failures: Option<crate::shell::FailureList>,
-    /// Waiting in the queue.
-    queued: bool,
+    /// Waiting in the queue, or for the user's answer: nothing is done yet.
+    waits: bool,
     /// Its card offers Pause, or Resume while `true` ([`crate::op_center::Job::can_pause`]).
     pause: Option<bool>,
 }
@@ -190,12 +190,28 @@ impl Explorer {
         true
     }
 
-    /// Top bar button plus its open list; takes no space when there are no jobs.
+    /// Top bar button plus its open list, with the line a screen reader is told of the jobs
+    /// ([`crate::op_news`]); takes no space when there are no jobs.
     pub(super) fn render_op_center(
         &self,
         window: &Window,
         cx: &mut Context<Self>,
     ) -> Option<AnyElement> {
+        let button = self.op_center_and_list(window, cx)?;
+        let (turn, line) = OpCenter::news(cx).unzip();
+        Some(
+            div()
+                .id("op-news")
+                // For the line to be in: the button and the list have names of their own.
+                .role(gpui::Role::Group)
+                .flex_none()
+                .a11y_announce_each(turn.unwrap_or(0), || line)
+                .child(button)
+                .into_any_element(),
+        )
+    }
+
+    fn op_center_and_list(&self, window: &Window, cx: &mut Context<Self>) -> Option<AnyElement> {
         let jobs = OpCenter::jobs(cx);
         if jobs.is_empty() {
             return None;
@@ -226,7 +242,7 @@ impl Explorer {
                     .clone()
                     .filter(|a| a.asks() || !job.progress.approved.load(Ordering::Relaxed)),
                 failures: job.failures.clone(),
-                queued: job.queued(),
+                waits: job.queued() || job.asks(),
                 pause: job.can_pause().then(|| job.paused()),
             })
             .collect();
@@ -596,10 +612,11 @@ fn job_row(ix: usize, mut row: Row, cx: &mut Context<Explorer>) -> AnyElement {
                             .rounded(theme::R_FULL)
                             .bg(theme::line())
                             .overflow_hidden()
-                            // Queued: an empty track, nothing is happening yet.
-                            .when(!row.queued, |d| {
+                            // Queued or asking: an empty track, nothing is happening yet.
+                            .when(!row.waits, |d| {
                                 d.child(
                                     div()
+                                        .debug_selector(move || format!("op-{job}-bar"))
                                         .h_full()
                                         .rounded(theme::R_FULL)
                                         // Paused: grey, standing still where it got to.

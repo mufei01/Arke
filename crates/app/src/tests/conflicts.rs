@@ -493,8 +493,8 @@ fn tab_to(cx: &mut VisualTestContext, role: &str, name: &str) {
 }
 
 /// Every choice in the dialog is read out, the same one again too (a new line each time, which a
-/// screen reader always reads), and after one for all also what starts it. The keyboard stays on
-/// the button pressed. Opened, Ctrl+2 and Enter replace everything that can be.
+/// screen reader always reads), and after one for all also what starts it, with the keyboard on
+/// it. "Replace all" and Enter then replace everything that can be.
 #[gpui::test]
 #[cfg_attr(not(windows), ignore = "written with Windows paths")]
 fn a_screen_reader_hears_every_choice(cx: &mut TestAppContext) {
@@ -533,15 +533,14 @@ fn a_screen_reader_hears_every_choice(cx: &mut TestAppContext) {
     cx.simulate_keystrokes("enter");
     let first = said(cx).expect("a choice is read out");
     assert_eq!(first.0, replaced, "a file against a folder isn't counted");
+    let go = ("Button".to_owned(), t!("conflict.go").into_owned());
+    assert_eq!(reads(cx), go, "the next Enter starts it");
+    tab_to(cx, "Button", &t!("conflict.all_replace"));
     space(cx);
     let second = said(cx).unwrap();
     assert_eq!(second.0, replaced);
     assert_ne!(first.1, second.1, "the same choice again is a new line");
-    assert_eq!(
-        reads(cx),
-        ("Button".to_owned(), t!("conflict.all_replace").into_owned()),
-        "the keyboard stays on the button"
-    );
+    assert_eq!(reads(cx), go);
     cx.simulate_keystrokes("ctrl-3");
     assert_eq!(said(cx).unwrap().0, all("3", &t!("conflict.skip")));
 
@@ -562,9 +561,10 @@ fn a_screen_reader_hears_every_choice(cx: &mut TestAppContext) {
         v.run_transfer(everything(), PathBuf::from(r"C:\dst"), false, cx);
     });
     wait_until(cx, &view, "asks again", |v| v.conflict_rows().is_some());
-    cx.simulate_keystrokes("ctrl-2");
+    tab_to(cx, "Button", &t!("conflict.all_replace"));
+    cx.simulate_keystrokes("enter");
     assert_eq!(said(cx).unwrap().0, replaced);
-    assert!(asking(&view, cx), "only Enter starts it");
+    assert!(asking(&view, cx), "only another Enter starts it");
     cx.simulate_keystrokes("enter");
     wait_until(cx, &view, "runs", |v| v.running.count() == 0);
     let ran = settled(&shell);
@@ -574,6 +574,100 @@ fn a_screen_reader_hears_every_choice(cx: &mut TestAppContext) {
         .iter()
         .filter(|item| item.landing == Landing::Replaces);
     assert_eq!(written_over.count(), 2);
+}
+
+/// Ctrl+L with the name conflict dialog open puts the keyboard in the path bar behind its veil,
+/// where typing a path would navigate the pane under the dialog: the dialog owns the keyboard.
+#[gpui::test]
+#[cfg_attr(not(windows), ignore = "written with Windows paths")]
+fn ctrl_l_does_nothing_behind_the_conflict_dialog(cx: &mut TestAppContext) {
+    let fs = two_folders();
+    let shell = Arc::new(FakeShell::default());
+    let (view, cx) = setup(cx, Arc::clone(&fs), Arc::clone(&shell), r"C:\src");
+    wait_until(cx, &view, "load", loaded(r"C:\src"));
+    view.update(cx, |v, cx| {
+        v.run_transfer(everything(), PathBuf::from(r"C:\dst"), false, cx);
+    });
+    wait_until(cx, &view, "asks", |v| v.conflict_rows().is_some());
+    assert!(!super::path_bar::editing_path(cx));
+    cx.simulate_keystrokes("ctrl-l");
+    assert!(
+        !super::path_bar::editing_path(cx),
+        "the path bar behind the dialog took the keyboard"
+    );
+    assert!(asking(&view, cx));
+}
+
+/// What a command of the pane could change, to see that none did.
+fn pane_state(
+    view: &Entity<Explorer>,
+    shell: &FakeShell,
+    cx: &mut VisualTestContext,
+) -> (
+    bool,
+    crate::explorer::ViewMode,
+    Option<PathBuf>,
+    String,
+    usize,
+) {
+    let editing = super::path_bar::editing_path(cx);
+    let (mode, path, query) = view.update(cx, |v, _| {
+        (
+            v.view_mode,
+            v.current_path().map(Path::to_path_buf),
+            v.query.clone(),
+        )
+    });
+    (editing, mode, path, query, shell.ops().len())
+}
+
+/// The keys of the pane's commands: where to type, back and forward, refresh, the views, hidden
+/// items, rename, delete, cut, copy, paste, undo and redo, new folder, the other side.
+const PANE_KEYS: &str = "ctrl-l alt-d ctrl-f ctrl-shift-f ctrl-k f5 alt-left alt-right alt-up \
+    ctrl-h ctrl-shift-6 ctrl-shift-2 ctrl-shift-5 ctrl-shift-9 delete ctrl-x ctrl-c ctrl-v ctrl-z \
+    ctrl-y ctrl-shift-n ctrl-shift-c ctrl-shift-a alt-c alt-m";
+
+/// While a dialog of the pane is open over it, none of the pane's commands does anything: the
+/// name conflict dialog and the confirmation (a permanent delete) alike.
+#[gpui::test]
+#[cfg_attr(not(windows), ignore = "written with Windows paths")]
+fn the_panes_commands_do_nothing_behind_its_dialogs(cx: &mut TestAppContext) {
+    let fs = two_folders();
+    let shell = Arc::new(FakeShell::default());
+    let (view, cx) = setup(cx, Arc::clone(&fs), Arc::clone(&shell), r"C:\src");
+    wait_until(cx, &view, "load", loaded(r"C:\src"));
+
+    // The confirmation.
+    cx.simulate_keystrokes("down shift-delete");
+    assert!(view.update(cx, |v, _| v.confirm_title().is_some()));
+    let before = pane_state(&view, &shell, cx);
+    for key in PANE_KEYS.split_whitespace() {
+        cx.simulate_keystrokes(key);
+        assert_eq!(
+            pane_state(&view, &shell, cx),
+            before,
+            "{key} did something behind the confirmation"
+        );
+        assert!(view.update(cx, |v, _| v.confirm_title().is_some()), "{key}");
+    }
+    cx.simulate_keystrokes("escape");
+    assert!(!view.update(cx, |v, _| v.confirm_title().is_some()));
+
+    // The name conflicts.
+    view.update(cx, |v, cx| {
+        v.run_transfer(everything(), PathBuf::from(r"C:\dst"), false, cx);
+    });
+    wait_until(cx, &view, "asks", |v| v.conflict_rows().is_some());
+    let before = pane_state(&view, &shell, cx);
+    for key in PANE_KEYS.split_whitespace() {
+        cx.simulate_keystrokes(key);
+        assert_eq!(
+            pane_state(&view, &shell, cx),
+            before,
+            "{key} did something behind the conflict dialog"
+        );
+        assert!(asking(&view, cx), "{key}");
+    }
 }
 
 /// Space down and up.

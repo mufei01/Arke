@@ -451,7 +451,7 @@ impl Shell for SystemShell {
         let (Some(then), Some(now)) = (local(time), local(SystemTime::now())) else {
             return String::new();
         };
-        short_time_text(wall(then), wall(now), || (None, None))
+        short_time_text(wall(then), wall(now), |_| None)
     }
 
     fn local_parts(&self, time: SystemTime) -> Option<[u16; 6]> {
@@ -523,6 +523,11 @@ impl Shell for SystemShell {
     /// By the lookup [`Self::open`] goes by: the type's default app is Arke's desktop entry.
     fn opens_with_arke(&self, path: &Path) -> bool {
         default_entry(path).is_some_and(|e| e.id == arke_platform::linux::DESKTOP_ID)
+    }
+
+    /// No app for the type, or one that opens folders too: a file manager.
+    fn opens_as_folder(&self, path: &Path) -> bool {
+        default_entry(path).is_none_or(|e| e.mime_types.iter().any(|t| t == mime::DIRECTORY))
     }
 
     fn open_many(

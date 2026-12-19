@@ -397,7 +397,7 @@ impl Explorer {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let dir = arke_core::remote::canonical(dir);
+        let dir = arke_core::site::canonical(dir);
         let here = self.current_path() == Some(dir.as_path());
         self.search.within = (!here).then_some(dir);
         // Walk again from the new root.
@@ -427,10 +427,7 @@ impl Explorer {
                 if let Some(name) = crate::place_names::shown_name(&self.display.place_names, dir) {
                     return name;
                 }
-                dir.file_name().map_or_else(
-                    || dir.display().to_string(),
-                    |n| n.to_string_lossy().into_owned(),
-                )
+                arke_core::path::shown_name(dir)
             },
             |rel| rel.display().to_string(),
         ))
@@ -864,7 +861,7 @@ impl Explorer {
                     .text_color(theme::text_subtle())
                     .child(t!("search.index_enable_tip").to_string()),
             )
-            .child(
+            .child(Self::own_press(
                 crate::components::Button::new(
                     "scope-enable-index",
                     t!("scope.enable").into_owned(),
@@ -877,7 +874,8 @@ impl Explorer {
                     GlobalSearch::enable(cx);
                     this.run_global(cx);
                 })),
-            )
+                cx,
+            ))
             .into_any_element()
     }
 
@@ -915,7 +913,7 @@ impl Explorer {
         let mut row = div().mt(theme::s_8()).flex().gap(theme::s_8());
         for (target, id, label) in targets {
             let target = *target;
-            row = row.child(
+            row = row.child(Self::own_press(
                 crate::components::Button::new(*id, label.to_string())
                     .icon(target.icon())
                     .size(crate::components::ButtonSize::Regular)
@@ -924,7 +922,8 @@ impl Explorer {
                         this.set_scope(target, cx);
                         this.keep_filter_focus(window, cx);
                     })),
-            );
+                cx,
+            ));
         }
         Some(row.into_any_element())
     }
@@ -976,18 +975,13 @@ impl Explorer {
 
     /// The name of the folder this pane shows (a drive's full path).
     pub(super) fn folder_label(&self) -> Option<String> {
-        self.display_path().map(|p| {
-            p.file_name().map_or_else(
-                || p.display().to_string(),
-                |n| n.to_string_lossy().into_owned(),
-            )
-        })
+        self.display_path().map(crate::place_names::folder_name)
     }
 
     /// The search box's placeholder for the scope in use, always starting with the same verb:
     /// "Search <folder> (Ctrl+F)", "Search subfolders of <folder>", "Search this PC". `short`
     /// drops the folder's name, for a box too narrow for it.
-    pub(crate) fn filter_placeholder(&self, locale: &str, short: bool) -> String {
+    pub(crate) fn filter_placeholder(&self, locale: &str, short: bool, cx: &App) -> String {
         let name = if short {
             None
         } else if self.scope() == Scope::Subfolders {
@@ -996,9 +990,22 @@ impl Explorer {
             self.folder_label()
         };
         match (self.scope(), name) {
-            (Scope::Here, None) => t!("filter.placeholder", locale = locale),
+            // Ctrl+F, or what the user gave "Find in this folder" instead.
+            (Scope::Here, None) => {
+                return crate::commands::with_key_in(
+                    t!("filter.placeholder", locale = locale),
+                    "focus_filter",
+                    locale,
+                    cx,
+                );
+            }
             (Scope::Here, Some(folder)) => {
-                t!("filter.placeholder_in", folder = folder, locale = locale)
+                return crate::commands::with_key_in(
+                    t!("filter.placeholder_in", folder = folder, locale = locale),
+                    "focus_filter",
+                    locale,
+                    cx,
+                );
             }
             (Scope::Subfolders, None) => t!("filter.search_placeholder", locale = locale),
             (Scope::Subfolders, Some(name)) => {
@@ -1093,8 +1100,15 @@ impl Explorer {
         )
     }
 
-    /// One segment of the scope row; `at`: the keyboard is on it.
-    fn scope_segment(scope: Scope, on: bool, at: bool, cx: &mut Context<Self>) -> AnyElement {
+    /// One segment of the scope row; `at`: the keyboard is on it; `key`: the shortcut that picks
+    /// it, which a screen reader gets as the segment's key shortcut (#1033).
+    fn scope_segment(
+        scope: Scope,
+        on: bool,
+        at: bool,
+        key: Option<String>,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
         div()
             .id(match scope {
                 Scope::Here => "scope-here",
@@ -1103,6 +1117,7 @@ impl Explorer {
             })
             .a11y_lazy(gpui::Role::RadioButton, || scope.label().to_string())
             .aria_toggled(crate::a11y::toggled(on))
+            .when_some(key, gpui::StatefulInteractiveElement::aria_keyshortcuts)
             .when(at, gpui::StatefulInteractiveElement::aria_active_descendant)
             .flex_1()
             .min_w_0()
@@ -1149,15 +1164,22 @@ impl Explorer {
             .into_any_element()
     }
 
+    /// The keys that choose each scope, in the order of [`Scope::ALL`], as set in Settings
+    /// (`None`: cleared).
+    fn scope_keys(cx: &App) -> [Option<String>; 3] {
+        let overrides = crate::settings::SettingsStore::try_global(cx)
+            .map_or_else(Default::default, |s| s.read(cx).settings.shortcuts.clone());
+        ["focus_filter", "focus_search", "focus_computer_search"].map(|id| {
+            crate::commands::find(id)
+                .and_then(|command| crate::commands::shown_key(command, &overrides, cx))
+        })
+    }
+
     /// The keys that choose each scope, under its segment, as they are set in Settings (#1033): a
     /// segment is too narrow to hold its name and "Ctrl+Shift+F" side by side. A scope whose key
     /// was cleared leaves its place empty, so the others stay under their segments.
-    fn scope_keys_row(cx: &App) -> AnyElement {
-        let overrides = crate::settings::SettingsStore::try_global(cx)
-            .map_or_else(Default::default, |s| s.read(cx).settings.shortcuts.clone());
-        let cells = ["focus_filter", "focus_search", "focus_computer_search"].map(|id| {
-            let key = crate::commands::find(id)
-                .and_then(|command| crate::commands::shown_key(command, &overrides, cx));
+    fn scope_keys_row(keys: [Option<String>; 3]) -> AnyElement {
+        let cells = keys.map(|key| {
             div()
                 .flex_1()
                 .min_w_0()
@@ -1188,11 +1210,14 @@ impl Explorer {
         let rows = self.panel_rows(cx);
         // The keyboard position, while the panel has focus and no menu is open.
         let cursor = (keyboard && self.panel.menu.is_none()).then(|| self.panel_at(&rows));
+        let keys = Self::scope_keys(cx);
+        let mut shortcuts = keys.clone().into_iter();
         let segments = Scope::ALL.map(|scope| {
             Self::scope_segment(
                 scope,
                 scope == current,
                 cursor == Some(PanelItem::Scope(scope)),
+                shortcuts.next().flatten(),
                 cx,
             )
         });
@@ -1264,7 +1289,7 @@ impl Explorer {
                             .a11y(gpui::Role::RadioGroup, t!("scope.section"))
                             .children(segments),
                     )
-                    .child(Self::scope_keys_row(cx))
+                    .child(Self::scope_keys_row(keys))
                     .child(status),
             )
             .child(self.render_filter_section(cursor, cx))
@@ -1291,8 +1316,9 @@ impl crate::page_filter::FilterPage for Explorer {
         (self.scope().icon(), self.scope_chip_label().into())
     }
 
-    fn search_placeholder(&self) -> SharedString {
-        self.filter_placeholder(&rust_i18n::locale(), false).into()
+    fn search_placeholder(&self, cx: &App) -> SharedString {
+        self.filter_placeholder(&rust_i18n::locale(), false, cx)
+            .into()
     }
 
     fn search_box(&self) -> Option<gpui::Entity<crate::page_filter::SearchBox>> {

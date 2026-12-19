@@ -15,15 +15,16 @@
 
 use super::split::{Reopen, Source};
 use super::{
-    ArchiveError, ExtractOptions, ExtractProgress, ExtractSummary, Written, ZipEntryInfo,
+    ArchiveError, Dest, ExtractOptions, ExtractProgress, ExtractSummary, Written, ZipEntryInfo,
     ZipOutcome, cancelled, extract_zip_entry,
 };
 use parking_lot::Mutex;
 use std::collections::HashSet;
 use std::io::{BufReader, Read, Seek};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::time::SystemTime;
 
 /// Fewer files than this per thread: another thread isn't worth starting.
 const FILES_PER_WORKER: usize = 8;
@@ -91,7 +92,7 @@ fn short_name_like(name: &str) -> bool {
 
 /// State shared by the threads of one extraction.
 struct Shared {
-    /// The next entry to take.
+    /// The next of the entries to take.
     next: AtomicUsize,
     /// Cancelled, or a thread failed: every thread stops, and its file copy checks this.
     stop: AtomicBool,
@@ -99,6 +100,8 @@ struct Shared {
     summary: Mutex<ExtractSummary>,
     /// The error of the first entry that failed, with its index.
     failed: Mutex<Option<(usize, ArchiveError)>>,
+    /// The folders made, with the dates they get once every thread is done.
+    folders: Mutex<Vec<(PathBuf, SystemTime)>>,
 }
 
 impl Shared {
@@ -107,7 +110,7 @@ impl Shared {
         &self,
         zip: &mut zip::ZipArchive<R>,
         entries: &[ZipEntryInfo],
-        dest: &Path,
+        dest: Dest<'_>,
         opts: &ExtractOptions<'_>,
         inner: &ExtractOptions<'_>,
     ) {
@@ -132,9 +135,12 @@ impl Shared {
             let Some(info) = entries.get(i) else {
                 break;
             };
-            match extract_zip_entry(zip, i, info, dest, inner, &mut on_bytes) {
+            match extract_zip_entry(zip, info, dest, inner, &mut on_bytes) {
                 Ok(outcome) => {
                     outcome.count(&mut summary);
+                    if let Some(folder) = outcome.folder_date(info) {
+                        self.folders.lock().push(folder);
+                    }
                     if outcome == ZipOutcome::File(Written::Done) {
                         self.progress.lock().files += 1;
                     }
@@ -168,7 +174,7 @@ pub(super) fn extract(
     mut zip: zip::ZipArchive<BufReader<Source>>,
     reopen: &Reopen<'_>,
     entries: &[ZipEntryInfo],
-    dest: &Path,
+    dest: Dest<'_>,
     opts: &ExtractOptions<'_>,
     progress: ExtractProgress,
     workers: usize,
@@ -179,6 +185,7 @@ pub(super) fn extract(
         progress: Mutex::new(progress),
         summary: Mutex::new(ExtractSummary::default()),
         failed: Mutex::new(None),
+        folders: Mutex::new(Vec::new()),
     };
     let inner = ExtractOptions {
         cancel: &shared.stop,
@@ -218,6 +225,7 @@ pub(super) fn extract(
     if let Some((_, error)) = shared.failed.into_inner() {
         return Err(error);
     }
+    dest.set_folder_dates(&shared.folders.into_inner());
     let mut summary = shared.summary.into_inner();
     summary.cancelled = cancelled(opts);
     Ok(summary)
@@ -226,7 +234,6 @@ pub(super) fn extract(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::path::PathBuf;
 
     fn file(rel: &str) -> ZipEntryInfo {
         ZipEntryInfo {

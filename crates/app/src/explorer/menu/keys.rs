@@ -12,8 +12,8 @@ use super::{
 use crate::explorer::Explorer;
 
 /// Hover delay before a submenu opens or switches, so moving diagonally into a submenu doesn't
-/// close it.
-const SUBMENU_DELAY: Duration = Duration::from_millis(180);
+/// close it. The sort flyout's submenus wait as long (`explorer/sortopts.rs`).
+pub(in crate::explorer) const SUBMENU_DELAY: Duration = Duration::from_millis(180);
 
 /// How far (physical pixels) the pointer may drift from where a menu opened and still count as
 /// resting there.
@@ -188,8 +188,8 @@ impl Explorer {
 
     /// Left: closes the innermost submenu and returns to the row that opened it; on the icon row,
     /// the button before.
-    pub(super) fn menu_left(&mut self, _: &MenuLeft, _: &mut Window, cx: &mut Context<Self>) {
-        if self.step_action(false, cx) {
+    pub(super) fn menu_left(&mut self, _: &MenuLeft, window: &mut Window, cx: &mut Context<Self>) {
+        if self.step_action(false, cx) || self.leave_side_menu(window, cx) {
             return;
         }
         if let Some(menu) = self.context_menu.open.as_mut()
@@ -245,6 +245,9 @@ impl Explorer {
         true
     }
 
+    /// Enter: opens the highlighted submenu or runs the highlighted row. On one that can't be
+    /// picked (greyed while the highlight was on it) nothing happens and the menu stays, as a
+    /// click on it does; with no row highlighted the menu closes.
     pub(super) fn menu_confirm(
         &mut self,
         _: &MenuConfirm,
@@ -261,8 +264,10 @@ impl Explorer {
                 _ => None,
             }
         });
+        let on_row = (self.context_menu.open.as_ref()).is_some_and(|m| m.highlighted.is_some());
         match command {
             Some(command) => self.run_menu_command(command, window, cx),
+            None if on_row => {}
             None => self.close_menu(window, cx),
         }
     }
@@ -283,6 +288,7 @@ impl Explorer {
             self.menu_left(&MenuLeft, window, cx);
             return;
         }
+        log::info!("menu closes: Esc");
         self.close_menu(window, cx);
     }
 
@@ -295,8 +301,8 @@ impl Explorer {
         if let Some(mut menu) = self.context_menu.open.take() {
             menu.hover_task = None;
             menu.watch.clear();
+            self.give_back_keys(&menu, window, cx);
             crate::motion::Leaving::start(self, menu, |this| &mut this.context_menu.closing, cx);
-            window.focus(&self.list_focus, cx);
             cx.notify();
         }
     }
@@ -346,6 +352,9 @@ impl Explorer {
         let Some(menu) = self.context_menu.open.as_mut() else {
             return;
         };
+        if let Some(side) = &menu.side {
+            side.entered.set(true);
+        }
         let want: Vec<usize> = menu
             .open
             .iter()

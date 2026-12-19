@@ -16,7 +16,9 @@
 //!                                                 crates/app/assets/whats_new
 //! cargo xtask release-version <stable|rc|nightly> [--number N]
 //!                                                 print the version a build would get
-//! cargo xtask i18n <status|missing|merge> ...     translation helper for the locale files (i18n.rs)
+//! cargo xtask i18n <status|report|check|missing|merge|add> ...
+//!                                                 translation helper for the locale files, and
+//!                                                 the tool that adds a language (i18n.rs)
 //! cargo xtask licenses                            regenerate THIRD_PARTY_LICENSES.md (cargo-about)
 //! cargo xtask build <stable|rc|nightly> [--number N] [--arch x64|arm64] [--fast]
 //!                                                 package the exes into dist/ (exe, installer,
@@ -531,7 +533,7 @@ fn release_notes(channel: &str, version: &str) -> String {
         if let Some(at) = changelog.find(&head) {
             let rest = &changelog[at + head.len()..];
             let end = rest.find("\n## ").unwrap_or(rest.len());
-            return rest[..end].trim().to_string();
+            return without_issue_refs(rest[..end].trim());
         }
         return String::new();
     }
@@ -539,7 +541,55 @@ fn release_notes(channel: &str, version: &str) -> String {
     if changes.is_empty() {
         return "(No changes recorded for this build.)".into();
     }
-    section(&changes, "en")
+    without_issue_refs(&section(&changes, "en"))
+}
+
+/// The notes without their issue numbers: the changelog ends entries with parenthetical lists
+/// such as "(#388)" or "(#1, #2)" (or "(#1 #2)"), which name issues in the upstream tracker.
+/// This fork has no issue tracker of its own, so GitHub would turn them into links to issues that
+/// don't exist. Other parenthetical text, and a `#` outside such a list, stays as it is.
+fn without_issue_refs(notes: &str) -> String {
+    /// Whether the text inside parentheses is nothing but `#`-prefixed issue numbers, separated
+    /// by commas and/or spaces.
+    fn only_issue_numbers(inside: &str) -> bool {
+        let mut any = false;
+        for part in inside.split(|c: char| c == ',' || c.is_whitespace()) {
+            if part.is_empty() {
+                continue;
+            }
+            any = true;
+            let Some(number) = part.strip_prefix('#') else {
+                return false;
+            };
+            if number.is_empty() || !number.bytes().all(|b| b.is_ascii_digit()) {
+                return false;
+            }
+        }
+        any
+    }
+
+    let mut stripped = String::with_capacity(notes.len());
+    for line in notes.split_inclusive('\n') {
+        let mut kept_from = 0;
+        while let Some(relative) = line[kept_from..].find("(#") {
+            let open = kept_from + relative;
+            let Some(relative_close) = line[open..].find(')') else {
+                break;
+            };
+            let close = open + relative_close;
+            if !only_issue_numbers(&line[open + 1..close]) {
+                // Not a list of issue numbers: keep this "(" and look after it.
+                stripped.push_str(&line[kept_from..open + 2]);
+                kept_from = open + 2;
+                continue;
+            }
+            // Drop the space that set the list off from the sentence, too.
+            stripped.push_str(line[kept_from..open].trim_end());
+            kept_from = close + 1;
+        }
+        stripped.push_str(&line[kept_from..]);
+    }
+    stripped
 }
 
 /// Lists changes grouped by major, minor and patch, in `lang`.
@@ -1359,14 +1409,54 @@ fn prebuilt_linux(dist: &Path, version: &str) -> Result<Vec<PathBuf>> {
     }
     // In every release, Linux files or not: `releases/latest/download/install.sh` must work while
     // the stable releases are for Windows alone (it then installs the newest RC).
-    let script = if found.is_empty() {
-        root().join("packaging").join("linux").join(INSTALL_SCRIPT)
-    } else {
-        dist.join(INSTALL_SCRIPT)
-    };
+    let script = dist.join(INSTALL_SCRIPT);
+    if found.is_empty() {
+        let own = root().join("packaging").join("linux").join(INSTALL_SCRIPT);
+        std::fs::copy(&own, &script)
+            .with_context(|| format!("copying {} to {}", own.display(), script.display()))?;
+        write_sha256(&script)?;
+    }
     ensure!(script.is_file(), "{} not found", script.display());
     found.push(script);
     Ok(found)
+}
+
+/// The files of `uploads` a release doesn't have yet, given the assets it has (GitHub's JSON):
+/// what is left when an earlier try stopped halfway. One that is there with other bytes is an
+/// error, not replaced: someone may have it already. A signature may differ and still be good.
+fn missing_uploads(
+    uploads: Vec<(PathBuf, String)>,
+    assets: &serde_json::Value,
+) -> Result<Vec<(PathBuf, String)>> {
+    let there = |name: &str| {
+        assets
+            .as_array()
+            .into_iter()
+            .flatten()
+            .find(|a| a["name"] == name && a["state"] == "uploaded")
+    };
+    let mut missing = Vec::new();
+    for (file, name) in uploads {
+        let Some(asset) = there(&name) else {
+            missing.push((file, name));
+            continue;
+        };
+        if name.ends_with(".minisig") {
+            continue;
+        }
+        let bytes = std::fs::read(&file).with_context(|| format!("reading {}", file.display()))?;
+        let digest = Sha256::digest(&bytes)
+            .iter()
+            .fold("sha256:".to_owned(), |mut s, b| {
+                let _ = write!(s, "{b:02x}");
+                s
+            });
+        ensure!(
+            asset["digest"] == digest.as_str(),
+            "the release has another {name} already"
+        );
+    }
+    Ok(missing)
 }
 
 /// Publishes to GitHub Releases: creates the v<version> release (RC and nightly marked as
@@ -1374,6 +1464,10 @@ fn prebuilt_linux(dist: &Path, version: &str) -> Result<Vec<PathBuf>> {
 /// page opens on the download table ([`download_table`]); a stable release also has the exes and
 /// installers under names without a version ([`make_latest_copies`]), each with its own .sha256
 /// and .minisig, for the README's links.
+///
+/// The release is a draft until every file is up, so a step that fails leaves nothing half
+/// published (0.13.0 was out without its fixed-name files, and the README's links were dead).
+/// Run again, it goes on with the files the release doesn't have.
 #[expect(clippy::too_many_lines, reason = "one release, step by step")]
 fn cmd_publish(args: &[String]) -> Result<()> {
     let repo = releases_repo();
@@ -1447,32 +1541,60 @@ fn cmd_publish(args: &[String]) -> Result<()> {
         ensure!(pdb.is_file(), "{} not found", pdb.display());
         uploads.push((pdb, name));
     }
-    let body = serde_json::json!({
-        "tag_name": format!("v{version}"),
-        "name": format!("Arke {version}"),
-        "body": release_page(&repo, &version, &packaged, &notes),
-        "prerelease": channel != "stable",
-    });
-    let created = curl(&[
-        "-sS",
-        "-X",
-        "POST",
-        "-H",
-        &format!("Authorization: Bearer {token}"),
-        "-H",
-        "Accept: application/vnd.github+json",
-        &format!("https://api.github.com/repos/{repo}/releases"),
-        "-d",
-        &body.to_string(),
-    ])
-    .with_context(|| format!("creating release v{version} on {repo}"))?;
-    let release: serde_json::Value = serde_json::from_str(&created)
-        .with_context(|| format!("parsing the GitHub response: {created}"))?;
+    for (file, name) in &uploads {
+        ensure!(file.is_file(), "{} not found for {name}", file.display());
+    }
+    let api = |method: &str, path: &str, body: Option<&serde_json::Value>| {
+        let auth = format!("Authorization: Bearer {token}");
+        let url = format!("https://api.github.com/repos/{repo}/{path}");
+        let body = body.map(ToString::to_string);
+        let mut args = vec![
+            "-sS",
+            "-X",
+            method,
+            "-H",
+            &auth,
+            "-H",
+            "Accept: application/vnd.github+json",
+            &url,
+        ];
+        if let Some(body) = &body {
+            args.extend(["-d", body]);
+        }
+        let answer = curl(&args).with_context(|| format!("{method} {path} on {repo}"))?;
+        serde_json::from_str::<serde_json::Value>(&answer)
+            .with_context(|| format!("parsing the GitHub response: {answer}"))
+    };
+    let tag = format!("v{version}");
+    // A draft isn't found by its tag, only in the list.
+    let releases = api("GET", "releases?per_page=30", None)?;
+    let before = releases
+        .as_array()
+        .with_context(|| format!("listing the releases failed: {releases}"))?
+        .iter()
+        .find(|r| r["tag_name"] == tag.as_str());
+    let release = match before {
+        Some(release) => {
+            println!("{tag} is there already: uploading what it lacks");
+            release.clone()
+        }
+        None => api(
+            "POST",
+            "releases",
+            Some(&serde_json::json!({
+                "tag_name": tag,
+                "name": format!("Arke {version}"),
+                "body": release_page(&repo, &version, &packaged, &notes),
+                "prerelease": channel != "stable",
+                "draft": true,
+            })),
+        )?,
+    };
     let id = release["id"]
         .as_u64()
-        .with_context(|| format!("creating the release failed: {created}"))?;
-    for (file, name) in uploads {
-        curl(&[
+        .with_context(|| format!("creating the release failed: {release}"))?;
+    for (file, name) in missing_uploads(uploads, &release["assets"])? {
+        let answer = curl(&[
             "-sS",
             "-X",
             "POST",
@@ -1485,11 +1607,24 @@ fn cmd_publish(args: &[String]) -> Result<()> {
             &format!("https://uploads.github.com/repos/{repo}/releases/{id}/assets?name={name}"),
         ])
         .with_context(|| format!("uploading {}", file.display()))?;
+        // GitHub's refusal is an answer too, not an error of curl's.
+        let uploaded = serde_json::from_str::<serde_json::Value>(&answer)
+            .is_ok_and(|asset| asset["state"] == "uploaded");
+        ensure!(uploaded, "uploading {name} failed: {answer}");
         println!("uploaded {name}");
     }
+    let published = api(
+        "PATCH",
+        &format!("releases/{id}"),
+        Some(&serde_json::json!({ "draft": false })),
+    )?;
+    ensure!(
+        published["draft"] == false,
+        "publishing the release failed: {published}"
+    );
     println!(
         "published: {}",
-        release["html_url"].as_str().unwrap_or_default()
+        published["html_url"].as_str().unwrap_or_default()
     );
     Ok(())
 }
@@ -1626,8 +1761,10 @@ mod tests {
         // A release for Windows alone still has install.sh, the repo's.
         assert_eq!(
             prebuilt_linux(dir.path(), "0.13.0").unwrap(),
-            [root().join("packaging").join("linux").join(INSTALL_SCRIPT)]
+            [dir.path().join(INSTALL_SCRIPT)]
         );
+        // With its checksum, which is uploaded beside it (0.13.0 stopped there).
+        assert!(dir.path().join("install.sh.sha256").is_file());
         for name in linux_names("0.13.0", LINUX_ARCHES[0])
             .into_iter()
             .chain([INSTALL_SCRIPT.to_owned()])
@@ -1649,6 +1786,38 @@ mod tests {
                 "install.sh",
             ]
         );
+    }
+
+    /// A release that stopped halfway gets only the files it lacks, and never other bytes under a
+    /// name it has.
+    #[test]
+    fn publishing_again_uploads_what_is_missing() {
+        let dir = tempfile::tempdir().unwrap();
+        let uploads: Vec<(PathBuf, String)> = ["a.exe", "a.exe.minisig", "b.exe", "c.exe"]
+            .into_iter()
+            .map(|name| {
+                let file = dir.path().join(name);
+                std::fs::write(&file, name).unwrap();
+                (file, name.to_owned())
+            })
+            .collect();
+        let (hash, _) = write_sha256(&dir.path().join("a.exe")).unwrap();
+        let mut assets = serde_json::json!([
+            { "name": "a.exe", "state": "uploaded", "digest": format!("sha256:{hash}") },
+            { "name": "a.exe.minisig", "state": "uploaded", "digest": "sha256:other" },
+            // An upload that was cut off.
+            { "name": "b.exe", "state": "starter", "digest": null },
+        ]);
+        let names = |assets: &serde_json::Value| -> Result<Vec<String>> {
+            Ok(missing_uploads(uploads.clone(), assets)?
+                .into_iter()
+                .map(|(_, name)| name)
+                .collect())
+        };
+        assert_eq!(names(&assets).unwrap(), ["b.exe", "c.exe"]);
+        assert_eq!(names(&serde_json::json!([])).unwrap().len(), 4);
+        assets[0]["digest"] = "sha256:other".into();
+        assert!(names(&assets).unwrap_err().to_string().contains("a.exe"));
     }
 
     /// The fixed-name copies are the same bytes as the versioned files, and each has a checksum
@@ -1721,6 +1890,31 @@ mod tests {
                  [.rpm]({base}/arke-0.12.0-linux-aarch64.rpm) · \
                  [Arch]({base}/arke-0.12.0-linux-aarch64.pkg.tar.zst) |"
             )
+        );
+    }
+
+    #[test]
+    fn release_notes_leave_out_the_issue_numbers() {
+        // Every form the changelog writes a fix's issues in.
+        assert_eq!(without_issue_refs("Pick one (#388)"), "Pick one");
+        assert_eq!(without_issue_refs("Pick one (#1, #2) (#3)"), "Pick one");
+        assert_eq!(without_issue_refs("Pick one (#1, #2)"), "Pick one");
+        assert_eq!(without_issue_refs("Pick one (#1 #2)"), "Pick one");
+        assert_eq!(
+            without_issue_refs("- A fix. (#7)\n- Another (#8)\n"),
+            "- A fix.\n- Another\n"
+        );
+        // A media marker after the list stays for the app's What's new cards.
+        assert_eq!(
+            without_issue_refs("- A feature (#9) <!-- media: name -->\n"),
+            "- A feature <!-- media: name -->\n"
+        );
+        // A number that isn't an issue reference is left alone.
+        assert_eq!(without_issue_refs("As in #5 (or so)"), "As in #5 (or so)");
+        assert_eq!(without_issue_refs("A list (#5a, #6)"), "A list (#5a, #6)");
+        assert_eq!(
+            without_issue_refs("Pick one (#1) and text"),
+            "Pick one and text"
         );
     }
 

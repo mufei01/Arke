@@ -44,6 +44,7 @@ use super::pane::PreviewPane;
 use super::quick_look::{floating, open_button};
 use crate::a11y::A11yExt as _;
 use crate::assets::Icon;
+use crate::settings::SettingsStore;
 use crate::theme;
 use crate::video_host::{Command, PlayState, Report, VideoSession};
 
@@ -51,6 +52,8 @@ use crate::video_host::{Command, PlayState, Report, VideoSession};
 pub(crate) const SEEK_STEP: f64 = 5.;
 /// The controls hide after this long without activity while the video plays.
 const HIDE_AFTER: Duration = Duration::from_secs(2);
+/// A changed volume goes to the settings once it has stayed put for this long.
+const SOUND_SAVE_AFTER: Duration = Duration::from_millis(300);
 /// A playing video that makes no progress for this long (no frame, no position) is given up: its
 /// host is ended and the poster frame comes back. Longer than any seek or buffering on local files.
 const STALL: Duration = Duration::from_secs(5);
@@ -160,12 +163,23 @@ pub(crate) enum VideoShown {
     Failed,
 }
 
-/// The volume and mute the next video starts with: what the last one was left at, in this
-/// window.
-#[derive(Clone, Copy, Debug)]
+/// The volume and mute of the video shown: what the last one was left at, kept in the settings
+/// (#1482), so the next one starts with them in any window, also after a restart.
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub(super) struct Sound {
     pub(super) volume: f64,
     pub(super) muted: bool,
+}
+
+impl Sound {
+    /// What the settings hold.
+    fn saved(cx: &mut App) -> Self {
+        let settings = &SettingsStore::global(cx).read(cx).settings;
+        Self {
+            volume: f64::from(settings.video_volume.min(100)) / 100.,
+            muted: settings.video_muted,
+        }
+    }
 }
 
 impl Default for Sound {
@@ -177,15 +191,14 @@ impl Default for Sound {
     }
 }
 
-/// Whether Quick Look plays this item: a local video or audio file with content (an online-only
-/// file isn't downloaded by looking at it, and servers' files aren't Windows').
+/// Whether Quick Look plays this item, if it has it on the disk: a video or audio file with
+/// content (an online-only file isn't downloaded by looking at it).
 fn plays(path: &Path, entry: &Entry) -> bool {
     // A `.ts` recording once its preview has read it (D703).
     matches!(known_kind(path, entry), FileKind::Video | FileKind::Audio)
         && !entry.is_dir_like()
         && !entry.is_cloud_placeholder()
         && entry.size > 0
-        && !arke_core::remote::is_remote(path)
 }
 
 /// `seconds` as the time Quick Look's details show lengths in.
@@ -251,7 +264,7 @@ impl PreviewPane {
             .preview
             .as_ref()
             .filter(|_| self.props.look_open)
-            .filter(|p| plays(&p.path, &p.entry))
+            .filter(|p| plays(&p.path, &p.entry) && self.on_disk(&p.path).is_some())
             .map(|p| p.path.as_path());
         let current = self.previewer.video.as_ref().map(|v| v.path.as_path());
         if wanted != current {
@@ -320,11 +333,15 @@ impl PreviewPane {
             volume: Rc::default(),
             sound_hover: false,
         };
-        let Some(session) = self.services.shell.open_video(&path, max) else {
+        let file = self.on_disk(&path).unwrap_or(&path);
+        let Some(session) = self.services.shell.open_video(file, max) else {
             self.previewer.video = Some(view(Status::Unavailable, None, None, None));
             return;
         };
         // File Explorer's and Photos' way: it plays at once, with sound.
+        if self.previewer.sound_save.is_none() {
+            self.previewer.sound = Sound::saved(cx);
+        }
         let sound = self.previewer.sound;
         if sound.volume < 1. {
             session.send(Command::Volume {
@@ -774,7 +791,29 @@ impl PreviewPane {
         if unmute {
             self.previewer.sound.muted = false;
         }
+        self.save_sound(cx);
         cx.notify();
+    }
+
+    /// Keeps the sound in the settings, once it has stayed put for [`SOUND_SAVE_AFTER`]: every
+    /// window takes in a settings change, too much for each step of the slider.
+    fn save_sound(&mut self, cx: &mut Context<Self>) {
+        self.previewer.sound_save = Some(cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(SOUND_SAVE_AFTER).await;
+            let _ = this.update(cx, |this, cx| {
+                this.previewer.sound_save = None;
+                let sound = this.previewer.sound;
+                SettingsStore::global(cx).update(cx, |store, cx| {
+                    store.update(
+                        |st| {
+                            st.video_volume = (sound.volume * 100.).round() as u8;
+                            st.video_muted = sound.muted;
+                        },
+                        cx,
+                    );
+                });
+            });
+        }));
     }
 
     fn video_toggle_mute(&mut self, cx: &mut Context<Self>) {
@@ -784,6 +823,7 @@ impl PreviewPane {
         };
         session.send(Command::Mute { muted });
         self.previewer.sound.muted = muted;
+        self.save_sound(cx);
         cx.notify();
     }
 

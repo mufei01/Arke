@@ -27,6 +27,17 @@ use crate::settings::SidebarSection;
 use crate::shelf::{ShelfItem, ShelfStore};
 use crate::theme;
 
+/// The empty shelf's tooltip: what it is for, and the key that adds the selection to it when it
+/// has one (it can be changed or cleared in Settings).
+fn shelf_tip(cx: &gpui::App) -> String {
+    let gap = t!("fail.sentence_gap");
+    let tip = t!("shelf.tip");
+    match crate::commands::key_now("add_to_shelf", cx) {
+        Some(shortcut) => format!("{tip}{gap}{}", t!("shelf.tip_key", shortcut = shortcut)),
+        None => format!("{tip}{}", gap.trim_end()),
+    }
+}
+
 /// Icon kind for a shelf item, from what the shelf recorded (no disk access).
 fn item_kind(item: &ShelfItem) -> FileKind {
     if item.is_dir {
@@ -41,15 +52,12 @@ fn item_kind(item: &ShelfItem) -> FileKind {
 }
 
 fn file_name(path: &Path) -> String {
-    path.file_name().map_or_else(
-        || path.display().to_string(),
-        |n| n.to_string_lossy().into_owned(),
-    )
+    arke_core::path::shown_name(path)
 }
 
 /// The folder an item is in, by name (a drive root keeps its full name, `D:\`).
 fn folder_name(path: &Path) -> String {
-    path.parent().map_or_default(file_name)
+    arke_core::path::folder_of(path).map_or_default(|folder| file_name(&folder))
 }
 
 impl Workspace {
@@ -92,10 +100,9 @@ impl Workspace {
 
     /// Goes to an item's folder in the active tab and selects it.
     fn reveal_from_shelf(&mut self, path: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
-        let (Some(parent), Some(name)) = (path.parent(), path.file_name()) else {
+        let Some((parent, name)) = arke_core::path::folder_and_name(&path) else {
             return;
         };
-        let (parent, name) = (parent.to_path_buf(), name.to_string_lossy().into_owned());
         self.active_view().update(cx, |e, cx| {
             e.navigate_selecting(parent, arke_core::NavKind::New, Some(name.into()), cx);
         });
@@ -172,12 +179,13 @@ impl Sidebar {
             .map(Path::to_path_buf)
     }
 
-    /// The Shelf row and, when open, its items and actions.
+    /// The Shelf row and, when open, its items and actions. `indent`: it stands under the
+    /// favorites' list, so its icon lines up with theirs, after the tree's chevron box (#1028).
     #[expect(
         clippy::too_many_lines,
         reason = "The row is one element chain (look, drop target, drag source, menu); split up it reads worse"
     )]
-    pub(super) fn render_shelf(&self, cx: &mut Context<Self>) -> Vec<AnyElement> {
+    pub(super) fn render_shelf(&self, indent: bool, cx: &mut Context<Self>) -> Vec<AnyElement> {
         let held = ShelfStore::global(cx).read(cx).shelf().clone();
         let present: Vec<PathBuf> = held.present();
         let open = self.shelf_open;
@@ -208,6 +216,11 @@ impl Sidebar {
                 .into_any_element(),
             None => glyph.with_transformation(turn(1.)).into_any_element(),
         };
+        let (lead, trail) = if indent {
+            (Some(glyph), None)
+        } else {
+            (None, Some(glyph))
+        };
         let mut header = div()
             .id("shelf-row")
             .debug_selector(|| "shelf-row".to_owned())
@@ -225,23 +238,28 @@ impl Sidebar {
             .flex()
             .flex_none()
             .items_center()
+            .group("shelf-row")
             .gap(theme::s_4())
-            .pl(theme::s_4())
+            // A section of its own has its icon where the other top-level rows have theirs
+            // (Home, the headings: the row's 8 px); under the favorites it keeps the tree's
+            // chevron box before the icon, so the icon lines up with the favorites' (#1028).
+            .pl(if indent { theme::s_4() } else { theme::s_8() })
             .pr(theme::s_8())
             .rounded(theme::r_8())
             .cursor_pointer()
             .hover(|s| s.bg(theme::wash()))
-            .child(
+            .children(lead.map(|glyph| {
                 div()
                     .size(theme::s_20())
                     .flex()
                     .flex_none()
                     .items_center()
                     .justify_center()
-                    .child(glyph),
-            )
+                    .child(glyph)
+            }))
             .child(
                 svg()
+                    .debug_selector(|| "shelf-icon".to_owned())
                     .path(Icon::Shelf.path())
                     .size(theme::icon())
                     .flex_none()
@@ -251,9 +269,29 @@ impl Sidebar {
                 div()
                     .flex_1()
                     .min_w_0()
-                    .truncate()
+                    .flex()
+                    .items_center()
                     .pl(theme::s_4())
-                    .child(t!("shelf.title").into_owned()),
+                    .child(
+                        div()
+                            .min_w_0()
+                            .truncate()
+                            .child(t!("shelf.title").into_owned()),
+                    )
+                    // The chevron follows the name, as on a heading: seen on hover, and always
+                    // while the shelf is closed.
+                    .children(trail.map(|glyph| {
+                        div()
+                            .h(theme::h_row_side())
+                            .ml(theme::s_4())
+                            .flex()
+                            .flex_none()
+                            .items_center()
+                            .when(open, |d| {
+                                d.invisible().group_hover("shelf-row", gpui::Styled::visible)
+                            })
+                            .child(glyph)
+                    })),
             )
             .when(!held.is_empty(), |d| {
                 d.child(
@@ -266,7 +304,7 @@ impl Sidebar {
             })
             // Explains itself until it's in use.
             .when(held.is_empty(), |d| {
-                d.tooltip(crate::workspace::tooltip(t!("shelf.tip").into_owned()))
+                d.tooltip(crate::workspace::tooltip(shelf_tip(cx)))
             })
             .on_click(self.on_window(|this, _: &ClickEvent, _, cx| this.toggle_shelf(cx)))
             .on_mouse_down(
@@ -348,9 +386,10 @@ impl Sidebar {
         let folder = folder_name(&path);
         let missing = item.missing;
         let tip = if missing {
-            t!("shelf.missing", path = path.display()).into_owned()
+            let shown = arke_core::path::shown(&path);
+            t!("shelf.missing", path = shown.display()).into_owned()
         } else {
-            path.display().to_string()
+            arke_core::path::shown_text(&path)
         };
         let group: SharedString = format!("shelf-item-{ix}").into();
         let menu = vec![
@@ -564,8 +603,7 @@ fn item_indent() -> gpui::Pixels {
 
 /// The folder an item is in, as a path (a drive root keeps its full name, `D:\`).
 fn location(path: &Path) -> String {
-    path.parent()
-        .map_or_default(|parent| parent.display().to_string())
+    arke_core::path::folder_of(path).map_or_default(|parent| arke_core::path::shown_text(&parent))
 }
 
 #[cfg(test)]

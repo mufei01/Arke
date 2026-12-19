@@ -254,6 +254,10 @@ impl Sidebar {
         let shelf_hidden = settings.is_hidden(SidebarSection::Shelf);
         let recycle_hidden = settings.is_hidden(SidebarSection::RecycleBin);
         let favorites_hidden = settings.is_hidden(SidebarSection::Favorites);
+        // Whether the favorites draw a list of folder rows (not just tiles, or a heading folded).
+        let favorites_listed = !favorites_hidden
+            && !settings.is_collapsed(SidebarSection::Favorites)
+            && !settings.pinned.is_empty();
         // While the layout editor is open, a hidden section keeps its place, faded.
         let editing = crate::layout::marks::on();
         let mut items: Vec<AnyElement> = Vec::new();
@@ -269,6 +273,10 @@ impl Sidebar {
             let rule = !items.is_empty() || below_tabs;
             let under_favorites =
                 matches!(last, Some(Item::Favorites | Item::RecycleBin | Item::Shelf));
+            // Their icon lines up with the favorites' rows (after a tree chevron's room) only
+            // under a list of them; as a section of their own, with Home's and the headings'
+            // (#1028).
+            let indented = under_favorites && favorites_listed;
             match section {
                 Item::Home => {
                     if let Some(row) = self.render_home_button(true, cx) {
@@ -301,7 +309,7 @@ impl Sidebar {
                         if rule && !under_favorites {
                             items.push(section_rule("open-recycle"));
                         }
-                        items.push(self.render_recycle_section(cx));
+                        items.push(self.render_recycle_section(indented, cx));
                     }
                 }
                 // The Shelf's rows (#323, #1028).
@@ -314,7 +322,7 @@ impl Sidebar {
                         if rule && !under_favorites {
                             items.push(section_rule("shelf-row"));
                         }
-                        items.extend(self.render_shelf(cx));
+                        items.extend(self.render_shelf(indented, cx));
                     }
                 }
                 Item::ThisPc => {
@@ -398,7 +406,7 @@ impl Sidebar {
     /// the button that puts the tabs on top. A section of its own, which Shift+Alt with Up and
     /// Down and its menu move among the others (R-10). `count`: how many tabs there are, shown
     /// after the title while they are stacked.
-    fn tabs_heading(&self, count: Option<usize>) -> AnyElement {
+    fn tabs_heading(&self, count: Option<usize>, cx: &gpui::App) -> AnyElement {
         let layout = &self.props.tabs.layout;
         // The tabs don't collapse: they are what's open (hiding the whole sidebar makes room).
         // New tab is a button in the heading, so the row it took goes to the tabs (#301).
@@ -465,7 +473,7 @@ impl Sidebar {
                                 .map(|label| label.pr(theme::s_8())),
                             ),
                     )
-                    .child(self.new_tab_button())
+                    .child(self.new_tab_button(cx))
                     .child(Workspace::workspaces_button(self.workspace.clone()))
                     .child(tab_layout_button(false)),
             });
@@ -650,7 +658,7 @@ impl Sidebar {
         let stacked = self.tabs_stacked(runs.below_drawn);
         let sidebar = sidebar
             .when(runs.above_drawn, |d| d.child(self.render_places_split(cx)))
-            .child(self.tabs_heading(stacked.then_some(self.props.tabs.rows.len())));
+            .child(self.tabs_heading(stacked.then_some(self.props.tabs.rows.len()), cx));
         let sidebar = if stacked {
             sidebar.child(self.render_tab_stack(cx))
         } else {
@@ -718,9 +726,16 @@ impl Sidebar {
                 .when(runs.below_drawn, |d| d.flex_none().h(theme::s_12()))
                 // Stacked, a tab dropped on the stack goes to the end already: this space gives
                 // its least height to the places (it only grows once they have all of theirs).
+                // The same while the tabs scroll (#1631): a tab let go over the last one lands
+                // last, and the gaps between rows take drops too.
                 .when(!runs.below_drawn, |d| {
-                    d.flex_1()
-                        .min_h(if stacked { px(0.) } else { theme::s_32() })
+                    let room = self.props.tabs.layout.borrow().list_room();
+                    let least = if stacked {
+                        px(0.)
+                    } else {
+                        Self::end_strip_least(self.props.tabs.rows.len(), room)
+                    };
+                    d.flex_1().min_h(least)
                 })
                 .on_drop(self.on_window(Workspace::drop_tab_at_end)),
         );
