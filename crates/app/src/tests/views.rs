@@ -1819,3 +1819,42 @@ fn a_narrow_icon_grid_keeps_one_clickable_column(cx: &mut TestAppContext) {
     cx.run_until_parked();
     assert_eq!(view.update(cx, |v, _| v.cursor), Some(1));
 }
+
+/// "Windows icons" in Details (no thumbnails) asks for the Windows icon of types that have
+/// thumbnails too, not only of the rest.
+#[gpui::test]
+#[cfg_attr(not(windows), ignore = "written with Windows paths")]
+fn windows_icons_cover_thumbnailed_types_in_details(cx: &mut TestAppContext) {
+    let fs = FakeFs::new();
+    fs.insert_dir(
+        r"C:\winicons",
+        vec![
+            file("clip.mp4", 100),
+            file("song.mp3", 100),
+            file("report.docx", 100),
+            file("paper.pdf", 100),
+            file("photo.png", 100),
+            file("notes.txt", 100),
+        ],
+    );
+    let shell = Arc::new(FakeShell::default());
+    let (view, cx) = setup(cx, Arc::clone(&fs), Arc::clone(&shell), r"C:\winicons");
+    wait_until(cx, &view, "load", loaded(r"C:\winicons"));
+    assert_eq!(view.update(cx, |v, _| v.view_mode), ViewMode::Details);
+    view.update(cx, |v, _| {
+        v.display.icon_source = crate::settings::IconSource::Windows;
+    });
+    let deadline = Instant::now() + Duration::from_secs(20);
+    loop {
+        cx.update(|window, _| window.refresh());
+        cx.run_until_parked();
+        let mut asked = shell.type_icons.lock().clone();
+        asked.sort();
+        asked.dedup();
+        if asked == ["docx", "mp3", "mp4", "pdf", "png", "txt"] {
+            break;
+        }
+        assert!(Instant::now() < deadline, "asked for {asked:?}");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}

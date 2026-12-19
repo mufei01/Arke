@@ -610,7 +610,9 @@ impl Explorer {
         range: Range<usize>,
         cx: &mut Context<Self>,
     ) -> Vec<Option<Arc<gpui::RenderImage>>> {
-        if !self.media_ok(dir, cx) {
+        let read = self.media_ok(dir, cx);
+        let icons = self.display.icon_source;
+        if !read && icons != crate::settings::IconSource::Windows {
             return Vec::new();
         }
         let icon_px =
@@ -619,10 +621,15 @@ impl Explorer {
             .map(|ix| {
                 let entry = entries.get(ix)?;
                 let path = dir.join(&*entry.name);
-                let icons = self.display.icon_source;
-                let key = self.media.update(cx, |media, cx| {
-                    media.shown_key(path, entry, None, icons, cx)
-                })?;
+                let key = if read {
+                    self.media.update(cx, |media, cx| {
+                        media.shown_key(path, entry, None, icons, cx)
+                    })?
+                } else {
+                    // A network location not read for pictures: only the registry's icon for the
+                    // type, as the middle column's rows show.
+                    MediaKey::windows_type_icon(entry)?
+                };
                 Some(key.with_icon_px(icon_px))
             })
             .collect();

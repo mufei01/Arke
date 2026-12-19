@@ -324,6 +324,9 @@ impl ShortcutTarget {
     fn key(&self, px: Option<u32>, icons: IconSource) -> Option<MediaKey> {
         if self.read {
             MediaKey::at(self.path.clone(), &self.entry, px, icons)
+        } else if icons == IconSource::Windows {
+            // Nothing is read for a target that isn't there: the icon Windows has for its type.
+            MediaKey::type_icon_of(self.entry.extension())
         } else {
             MediaKey::type_icon(&self.entry)
         }
@@ -711,33 +714,38 @@ impl MediaKey {
         // icon loader, which leaves the type's icon when it names none.
         // An icon file shows the picture in it where thumbnails are (#1377), else its icon.
         let icon_file_thumbnail = thumbnail_px.is_some() && entry.extension() == "ico";
-        let (kind, px) = if (wants_system_icon(entry) && !icon_file_thumbnail)
-            || wants_url_icon(entry)
-        {
-            (MediaKind::SystemIcon, 0)
-        } else if can_video_thumbnail(entry)
-            || can_audio_thumbnail(entry)
-            || maybe_transport_stream(entry)
-            || can_office_thumbnail(entry)
-            || can_oversized_thumbnail(entry)
-            || can_shell_image_thumbnail(entry)
-            || ((can_thumbnail(entry) || can_pdf_thumbnail(entry)) && asks_windows(&path, entry))
-        {
-            // Made by Windows in the thumbnail host. A `.ts` file is a video only if its first
-            // bytes say so, which the loader reads (D703): TypeScript keeps its icon. An Office
-            // document without a thumbnail from Windows keeps its icon too, and so does a HEIC
-            // picture when no provider for it is installed (#1392).
-            (MediaKind::Video, thumbnail_px?)
-        } else if can_pdf_thumbnail(entry) {
-            (MediaKind::Pdf, thumbnail_px?)
-        } else if let Some(px) = thumbnail_px.filter(|_| can_thumbnail(entry)) {
-            (MediaKind::Thumbnail, px)
-        } else if icons == IconSource::Windows {
-            // Everything else takes the icon File Explorer shows for it.
-            return Self::windows_icon(path, entry);
-        } else {
-            return None;
-        };
+        let windows = icons == IconSource::Windows;
+        // "Windows icons": a file Windows had no thumbnail for keeps the icon Explorer shows for
+        // its type, not Arke's. Arke's own icons don't depend on that answer.
+        let thumbnail_px = thumbnail_px.filter(|_| !(windows && has_no_preview(&path, entry)));
+        let (kind, px) =
+            if (wants_system_icon(entry) && !icon_file_thumbnail) || wants_url_icon(entry) {
+                (MediaKind::SystemIcon, 0)
+            } else if thumbnail_px.is_some()
+                && (can_video_thumbnail(entry)
+                    || can_audio_thumbnail(entry)
+                    || maybe_transport_stream(entry)
+                    || can_office_thumbnail(entry)
+                    || can_oversized_thumbnail(entry)
+                    || can_shell_image_thumbnail(entry)
+                    || ((can_thumbnail(entry) || can_pdf_thumbnail(entry))
+                        && asks_windows(&path, entry)))
+            {
+                // Made by Windows in the thumbnail host. A `.ts` file is a video only if its first
+                // bytes say so, which the loader reads (D703): TypeScript keeps its icon. An Office
+                // document without a thumbnail from Windows keeps its icon too, and so does a HEIC
+                // picture when no provider for it is installed (#1392).
+                (MediaKind::Video, thumbnail_px?)
+            } else if thumbnail_px.is_some() && can_pdf_thumbnail(entry) {
+                (MediaKind::Pdf, thumbnail_px?)
+            } else if let Some(px) = thumbnail_px.filter(|_| can_thumbnail(entry)) {
+                (MediaKind::Thumbnail, px)
+            } else if windows {
+                // Everything else takes the icon File Explorer shows for it.
+                return Self::windows_icon(path, entry);
+            } else {
+                return None;
+            };
         Some(Self {
             path,
             modified: entry.modified,
@@ -755,7 +763,12 @@ impl MediaKey {
     /// Key for an item whose file isn't read for a thumbnail ([`crate::explorer::Explorer`]'s
     /// `media_ok` said no): on a phone the picture the phone has of a photo or video, with
     /// `thumbnails`, until it turns out to have none; else the type's icon.
-    pub(crate) fn unread(dir: &Path, entry: &Entry, thumbnails: bool) -> Option<Self> {
+    pub(crate) fn unread(
+        dir: &Path,
+        entry: &Entry,
+        thumbnails: bool,
+        icons: IconSource,
+    ) -> Option<Self> {
         if thumbnails
             && can_device_thumbnail(entry)
             && arke_core::remote::RemoteUrl::from_path(dir).is_some_and(|url| url.scheme.is_mtp())
@@ -771,6 +784,10 @@ impl MediaKey {
                     assoc: 0,
                 });
             }
+        }
+        if icons == IconSource::Windows {
+            // Only what the registry gives for the type: no file of the folder is read there.
+            return Self::windows_type_icon(entry);
         }
         Self::type_icon(entry)
     }
@@ -840,15 +857,17 @@ impl MediaKey {
     /// extension, which only reads the registry (so network shares stay cheap).
     fn windows_icon(path: PathBuf, entry: &Entry) -> Option<Self> {
         if entry.is_cloud_placeholder() {
-            // Reading the file's icon could download an online-only cloud file.
-            return None;
+            // Reading the file's icon could download an online-only cloud file: the icon of its
+            // type is all that is asked for (the registry alone).
+            return Self::windows_type_icon(entry);
         }
         if entry.is_dir_like() {
             return Some(Self::system(path, entry));
         }
         let ext = entry.extension();
         if ext.is_empty() {
-            return None;
+            // A file without an extension has no type to ask about: its own icon.
+            return Some(Self::system(path, entry));
         }
         if icon_is_per_file(ext) {
             return Some(Self::system(path, entry));
@@ -3182,7 +3201,7 @@ mod shell_fallback_tests {
 
 #[cfg(test)]
 mod windows_icon_tests {
-    use super::{IconSource, MediaKey, MediaKind};
+    use super::{IconSource, MediaKey, MediaKind, remember_no_preview};
     use arke_core::Entry;
     use arke_core::entry::EntryKind;
     use std::path::{Path, PathBuf};
@@ -3215,9 +3234,11 @@ mod windows_icon_tests {
             "a picture still shows its thumbnail"
         );
 
-        // An online-only cloud file is never read for its icon.
+        // An online-only cloud file is never read for its icon: its type's registry icon shows.
         let online = entry("cloud.png", EntryKind::File, 0x40_0000);
-        assert!(MediaKey::sized(dir, &online, None, IconSource::Windows).is_none());
+        let key = MediaKey::sized(dir, &online, None, IconSource::Windows).unwrap();
+        assert_eq!(key.kind, MediaKind::SystemIcon);
+        assert_eq!(key.path, PathBuf::from("*.png"));
 
         // A drive without file icons (network shares) still gets registry type icons.
         let share = entry("plan.png", EntryKind::File, 0);
@@ -3226,5 +3247,124 @@ mod windows_icon_tests {
             Some(PathBuf::from("*.png"))
         );
         assert!(MediaKey::windows_type_icon(&folder).is_none());
+    }
+
+    /// Without thumbnails (Details, the columns' parent columns and the preview) the types that
+    /// would be thumbnailed still take Windows' icon instead of Arke's type icon.
+    #[test]
+    fn windows_icons_show_without_thumbnails_too() {
+        let dir = Path::new(r"C:\win-icons-details");
+        for name in [
+            "clip.mp4",
+            "song.mp3",
+            "report.docx",
+            "sheet.xlsx",
+            "deck.pptx",
+            "paper.pdf",
+            "photo.heic",
+            "photo.avif",
+            "photo.jxl",
+        ] {
+            let file = entry(name, EntryKind::File, 0);
+            let ext = name.rsplit('.').next().unwrap();
+            let key = MediaKey::sized(dir, &file, None, IconSource::Windows)
+                .unwrap_or_else(|| panic!("{name}: no Windows icon without thumbnails"));
+            assert_eq!(key.kind, MediaKind::SystemIcon, "{name}");
+            assert_eq!(
+                key.path,
+                PathBuf::from(format!("*.{ext}")),
+                "{name}: the registered icon of its type"
+            );
+            assert!(
+                MediaKey::sized(dir, &file, None, IconSource::Arke).is_none(),
+                "{name}: Arke's own icon stays its type's"
+            );
+        }
+        // Where a thumbnail can be shown, Windows' thumbnail is still asked for.
+        let video = entry("clip.mp4", EntryKind::File, 0);
+        assert_eq!(
+            MediaKey::sized(dir, &video, Some(192), IconSource::Windows)
+                .unwrap()
+                .kind,
+            MediaKind::Video
+        );
+        let pdf = entry("paper.pdf", EntryKind::File, 0);
+        assert_eq!(
+            MediaKey::sized(dir, &pdf, Some(192), IconSource::Windows)
+                .unwrap()
+                .kind,
+            MediaKind::Pdf
+        );
+        let doc = entry("report.docx", EntryKind::File, 0);
+        assert_eq!(
+            MediaKey::sized(dir, &doc, Some(192), IconSource::Windows)
+                .unwrap()
+                .kind,
+            MediaKind::Video
+        );
+    }
+
+    /// A file Windows has no thumbnail for falls back to the Windows icon of its type, not Arke's.
+    #[test]
+    fn windows_icons_replace_a_failed_thumbnail() {
+        let dir = Path::new(r"C:\win-icons-failed");
+        for name in [
+            "clip.mp4",
+            "song.mp3",
+            "report.docx",
+            "paper.pdf",
+            "photo.png",
+        ] {
+            let file = entry(name, EntryKind::File, 0);
+            let ext = name.rsplit('.').next().unwrap();
+            let thumbnail = MediaKey::sized(dir, &file, Some(192), IconSource::Windows).unwrap();
+            assert_ne!(
+                thumbnail.kind,
+                MediaKind::SystemIcon,
+                "{name}: a thumbnail is tried first"
+            );
+            remember_no_preview(&thumbnail);
+            let key = MediaKey::sized(dir, &file, Some(192), IconSource::Windows).unwrap();
+            assert_eq!(key.kind, MediaKind::SystemIcon, "{name}");
+            assert_eq!(key.path, PathBuf::from(format!("*.{ext}")), "{name}");
+            // Arke's own icons keep their thumbnail key and show their type icon meanwhile.
+            assert!(
+                MediaKey::sized(dir, &file, Some(192), IconSource::Arke).is_some(),
+                "{name}: Arke still asks for what it asks for"
+            );
+        }
+    }
+
+    /// No extension (nothing to ask the registry about), an online-only file (nothing read for
+    /// it) and a folder never read for pictures all still get the icon Explorer shows.
+    #[test]
+    fn windows_icons_for_files_without_a_registry_icon() {
+        let dir = Path::new(r"C:\win-icons-special");
+        let readme = entry("README", EntryKind::File, 0);
+        assert!(MediaKey::sized(dir, &readme, None, IconSource::Arke).is_none());
+        let key = MediaKey::sized(dir, &readme, None, IconSource::Windows).unwrap();
+        assert_eq!(key.kind, MediaKind::SystemIcon);
+        assert_eq!(key.path, dir.join("README"), "its own icon");
+
+        let share = Path::new(r"\\nas\share\docs");
+        let notes = entry("notes.txt", EntryKind::File, 0);
+        assert!(MediaKey::unread(share, &notes, false, IconSource::Arke).is_none());
+        let key = MediaKey::unread(share, &notes, false, IconSource::Windows).unwrap();
+        assert_eq!(key.kind, MediaKind::SystemIcon);
+        assert_eq!(key.path, PathBuf::from("*.txt"));
+        let folder = entry("Holiday", EntryKind::Dir, 0);
+        assert!(MediaKey::unread(share, &folder, false, IconSource::Windows).is_none());
+
+        // A link whose target is not read shows Windows' icon for what the target is named as.
+        let target = super::ShortcutTarget {
+            path: PathBuf::from(r"\\nas\share\gone.exe"),
+            entry: entry("gone.exe", EntryKind::File, 0),
+            read: false,
+        };
+        assert_eq!(
+            target.key(None, IconSource::Windows).unwrap().path,
+            PathBuf::from("*.exe")
+        );
+        assert!(target.key(None, IconSource::Arke).is_none());
     }
 }

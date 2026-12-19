@@ -529,13 +529,15 @@ impl Explorer {
                 media.shown_key(path.clone(), &entry, None, icons, cx)
             })
         } else {
-            crate::media::MediaKey::unread(&dir, &entry, false)
+            crate::media::MediaKey::unread(&dir, &entry, false, self.display.icon_source)
         };
         let key = key.map(|k| k.with_icon_px(px));
         let badge_px = super::view::cells::app_badge_side(pane::nothing_icon_size())
             .map(|side| crate::media::icon_source_px(f32::from(side), self.measured.ui_scale));
         let badge = badge_px
-            .filter(|_| key.is_none())
+            .filter(|_| {
+                key.is_none() && self.display.icon_source == crate::settings::IconSource::Arke
+            })
             .and_then(|px| crate::media::MediaKey::app_badge(&entry, px));
         let wanted: Vec<crate::media::MediaKey> = key.iter().chain(&badge).cloned().collect();
         if wanted.is_empty() {

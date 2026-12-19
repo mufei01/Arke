@@ -533,7 +533,7 @@ fn release_notes(channel: &str, version: &str) -> String {
         if let Some(at) = changelog.find(&head) {
             let rest = &changelog[at + head.len()..];
             let end = rest.find("\n## ").unwrap_or(rest.len());
-            return without_issue_refs(rest[..end].trim());
+            return notes::without_issue_refs(rest[..end].trim());
         }
         return String::new();
     }
@@ -541,55 +541,7 @@ fn release_notes(channel: &str, version: &str) -> String {
     if changes.is_empty() {
         return "(No changes recorded for this build.)".into();
     }
-    without_issue_refs(&section(&changes, "en"))
-}
-
-/// The notes without their issue numbers: the changelog ends entries with parenthetical lists
-/// such as "(#388)" or "(#1, #2)" (or "(#1 #2)"), which name issues in the upstream tracker.
-/// This fork has no issue tracker of its own, so GitHub would turn them into links to issues that
-/// don't exist. Other parenthetical text, and a `#` outside such a list, stays as it is.
-fn without_issue_refs(notes: &str) -> String {
-    /// Whether the text inside parentheses is nothing but `#`-prefixed issue numbers, separated
-    /// by commas and/or spaces.
-    fn only_issue_numbers(inside: &str) -> bool {
-        let mut any = false;
-        for part in inside.split(|c: char| c == ',' || c.is_whitespace()) {
-            if part.is_empty() {
-                continue;
-            }
-            any = true;
-            let Some(number) = part.strip_prefix('#') else {
-                return false;
-            };
-            if number.is_empty() || !number.bytes().all(|b| b.is_ascii_digit()) {
-                return false;
-            }
-        }
-        any
-    }
-
-    let mut stripped = String::with_capacity(notes.len());
-    for line in notes.split_inclusive('\n') {
-        let mut kept_from = 0;
-        while let Some(relative) = line[kept_from..].find("(#") {
-            let open = kept_from + relative;
-            let Some(relative_close) = line[open..].find(')') else {
-                break;
-            };
-            let close = open + relative_close;
-            if !only_issue_numbers(&line[open + 1..close]) {
-                // Not a list of issue numbers: keep this "(" and look after it.
-                stripped.push_str(&line[kept_from..open + 2]);
-                kept_from = open + 2;
-                continue;
-            }
-            // Drop the space that set the list off from the sentence, too.
-            stripped.push_str(line[kept_from..open].trim_end());
-            kept_from = close + 1;
-        }
-        stripped.push_str(&line[kept_from..]);
-    }
-    stripped
+    notes::without_issue_refs(&section(&changes, "en"))
 }
 
 /// Lists changes grouped by major, minor and patch, in `lang`.
@@ -1564,12 +1516,19 @@ fn cmd_publish(args: &[String]) -> Result<()> {
         uploads.push((sig, format!("{name}.minisig")));
     }
     for lang in LANGS {
+        let name = notes_asset(&version, lang);
         let file = if lang == "en" {
             notes_path.clone()
         } else {
-            root().join(notes::changelog_file(lang))
+            // The app reads this asset for What's new in its language: serve it without the
+            // upstream issue numbers, like the English notes, and sign what is uploaded.
+            let source = std::fs::read_to_string(root().join(notes::changelog_file(lang)))
+                .with_context(|| format!("reading {}", notes::changelog_file(lang)))?;
+            let file = root().join("dist").join(&name);
+            std::fs::write(&file, notes::without_issue_refs(&source))
+                .with_context(|| format!("writing {}", file.display()))?;
+            file
         };
-        let name = notes_asset(&version, lang);
         let sig = sign(&file, &name, &version, &key)?;
         uploads.push((file, name.clone()));
         uploads.push((sig, format!("{name}.minisig")));
@@ -1957,24 +1916,33 @@ mod tests {
     #[test]
     fn release_notes_leave_out_the_issue_numbers() {
         // Every form the changelog writes a fix's issues in.
-        assert_eq!(without_issue_refs("Pick one (#388)"), "Pick one");
-        assert_eq!(without_issue_refs("Pick one (#1, #2) (#3)"), "Pick one");
-        assert_eq!(without_issue_refs("Pick one (#1, #2)"), "Pick one");
-        assert_eq!(without_issue_refs("Pick one (#1 #2)"), "Pick one");
+        assert_eq!(notes::without_issue_refs("Pick one (#388)"), "Pick one");
         assert_eq!(
-            without_issue_refs("- A fix. (#7)\n- Another (#8)\n"),
+            notes::without_issue_refs("Pick one (#1, #2) (#3)"),
+            "Pick one"
+        );
+        assert_eq!(notes::without_issue_refs("Pick one (#1, #2)"), "Pick one");
+        assert_eq!(notes::without_issue_refs("Pick one (#1 #2)"), "Pick one");
+        assert_eq!(
+            notes::without_issue_refs("- A fix. (#7)\n- Another (#8)\n"),
             "- A fix.\n- Another\n"
         );
         // A media marker after the list stays for the app's What's new cards.
         assert_eq!(
-            without_issue_refs("- A feature (#9) <!-- media: name -->\n"),
+            notes::without_issue_refs("- A feature (#9) <!-- media: name -->\n"),
             "- A feature <!-- media: name -->\n"
         );
         // A number that isn't an issue reference is left alone.
-        assert_eq!(without_issue_refs("As in #5 (or so)"), "As in #5 (or so)");
-        assert_eq!(without_issue_refs("A list (#5a, #6)"), "A list (#5a, #6)");
         assert_eq!(
-            without_issue_refs("Pick one (#1) and text"),
+            notes::without_issue_refs("As in #5 (or so)"),
+            "As in #5 (or so)"
+        );
+        assert_eq!(
+            notes::without_issue_refs("A list (#5a, #6)"),
+            "A list (#5a, #6)"
+        );
+        assert_eq!(
+            notes::without_issue_refs("Pick one (#1) and text"),
             "Pick one and text"
         );
     }

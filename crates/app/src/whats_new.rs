@@ -228,7 +228,9 @@ pub(crate) fn changelog_file(lang: &str) -> &'static str {
 
 /// Text of a block without Markdown markup.
 pub(crate) fn plain(text: &str) -> String {
-    notes::plain(text)
+    // The fork has no issue tracker of its own: leave out the upstream issue numbers the
+    // changelog entries end with, in every language and on every release notes path.
+    notes::without_issue_refs(&notes::plain(text))
 }
 
 /// Orders versions: by number, and a prerelease before its stable release.
@@ -565,6 +567,16 @@ mod tests {
         assert_eq!(card_text("Pick one. (#1, #2) (#3)"), "Pick one.");
         assert_eq!(card_text("As in #5 (or so)"), "As in #5 (or so)");
         assert_eq!(card_text("(#1)"), "");
+    }
+
+    #[test]
+    fn the_list_leaves_out_the_issue_numbers() {
+        assert_eq!(plain("Pick one (#388)"), "Pick one");
+        assert_eq!(
+            plain("**Fix**: Pick one (#1, #2) <!-- media: x -->"),
+            "Fix: Pick one"
+        );
+        assert_eq!(plain("As in #5 (or so)"), "As in #5 (or so)");
     }
 
     #[test]

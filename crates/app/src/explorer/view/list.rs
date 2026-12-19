@@ -678,10 +678,8 @@ impl Explorer {
                         .filter(|_| known.as_ref().is_none_or(|here| here.of(e).is_none()))
                         .and_then(|px| MediaKey::folder_pictures(&dir, e, px))
                         .or_else(|| MediaKey::sized(&dir, e, thumb_px, icons))
-                } else if icons == crate::settings::IconSource::Windows {
-                    MediaKey::windows_type_icon(e)
                 } else {
-                    MediaKey::unread(&dir, e, thumb_px.is_some())
+                    MediaKey::unread(&dir, e, thumb_px.is_some(), icons)
                 };
                 key.map(|k| k.with_icon_px(icon_px))
             })
@@ -785,6 +783,10 @@ impl Explorer {
         icon: Pixels,
         cx: &mut Context<Self>,
     ) -> Vec<Option<Arc<RenderImage>>> {
+        // The badge is part of Arke's own type icons; Windows' icons carry their app's already.
+        if self.display.icon_source != crate::settings::IconSource::Arke {
+            return Vec::new();
+        }
         let Some(side) = super::cells::app_badge_side(icon) else {
             return Vec::new();
         };
